@@ -20,7 +20,7 @@ use ga::{
 };
 use gas::{
     subscription_server::{Subscription, SubscriptionServer},
-    EventInfo, EventInfos, EventsRequest,
+    EventInfo, EventInfos, EventTag, EventTags, EventsRequest,
 };
 use metrics::{LimiterState, Metric, MetricsMpmc};
 use std::sync::Arc;
@@ -207,6 +207,15 @@ impl Authorization for Handler {
                             // Keep out-of-range relay kinds from wrapping to a valid Nostr kind.
                             kind: Some(u32::try_from(event.kind).unwrap_or(u32::MAX)),
                             mute: Some(is_muted_gift_wrap(event)),
+                            tags: Some(EventTags {
+                                entries: event
+                                    .tags
+                                    .iter()
+                                    .map(|tag| EventTag {
+                                        values: tag.values.clone(),
+                                    })
+                                    .collect(),
+                            }),
                         }],
                     });
                 }
@@ -295,6 +304,16 @@ mod tests {
         let mut sub = handler.state.events.0.subscribe();
         let cases: &[(u64, &[&[&str]], bool)] = &[
             (1059, &[&["mute", "1"]], true),
+            (
+                1059,
+                &[
+                    &["future", "", "é"],
+                    &[],
+                    &["mute", "1"],
+                    &["future", "", "é"],
+                ],
+                true,
+            ),
             (1059, &[], false),
             (1059, &[&["Mute", "1"]], false),
             (1059, &[&["mute", " 1"]], false),
@@ -312,6 +331,7 @@ mod tests {
                 .extend(tags.iter().map(|values| ga::event::TagEntry {
                     values: values.iter().map(|value| (*value).to_owned()).collect(),
                 }));
+            let expected_tags = event.tags.clone();
             let reply = handler
                 .event_admit(tonic::Request::new(request))
                 .await
@@ -324,7 +344,17 @@ mod tests {
             assert_eq!(info.id, "07".repeat(32));
             assert_eq!(info.to, ["recipient"]);
             assert_eq!(info.kind, Some(kind.min(u64::from(u32::MAX)) as u32));
-            assert_eq!(info.mute, Some(mute), "kind {kind}, tags {tags:?}");
+            assert_eq!(info.mute, Some(mute), "kind {kind}");
+            let forwarded = info.tags.as_ref().unwrap();
+            assert_eq!(forwarded.entries.len(), expected_tags.len());
+            for (index, (actual, expected)) in
+                forwarded.entries.iter().zip(&expected_tags).enumerate()
+            {
+                assert!(
+                    actual.values == expected.values,
+                    "forwarded tag differs at index {index}"
+                );
+            }
         }
         server.abort();
     }
@@ -583,3 +613,7 @@ mod transport_tests {
         mint_server.abort();
     }
 }
+
+#[cfg(test)]
+#[path = "gas_tags_tests.rs"]
+mod gas_tags_tests;
