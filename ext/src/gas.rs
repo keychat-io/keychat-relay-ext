@@ -204,6 +204,9 @@ impl Authorization for Handler {
                         items: vec![EventInfo {
                             id: faster_hex::hex_string(&event.id),
                             to: tag.values[1..].to_vec(),
+                            // Keep out-of-range relay kinds from wrapping to a valid Nostr kind.
+                            kind: Some(u32::try_from(event.kind).unwrap_or(u32::MAX)),
+                            mute: Some(is_muted_gift_wrap(event)),
                         }],
                     });
                 }
@@ -211,6 +214,19 @@ impl Authorization for Handler {
         }
         Ok(tonic::Response::new(reply))
     }
+}
+
+fn is_muted_gift_wrap(event: &ga::Event) -> bool {
+    if event.kind != 1059 {
+        return false;
+    }
+
+    let mut mute_tags = event
+        .tags
+        .iter()
+        .map(|tag| tag.values.as_slice())
+        .filter(|values| values.first().is_some_and(|name| name == "mute"));
+    matches!(mute_tags.next(), Some([_, value]) if value == "1") && mute_tags.next().is_none()
 }
 
 #[allow(clippy::result_large_err)] // tonic requires Status as the stream error
@@ -259,6 +275,58 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+    #[tokio::test]
+    async fn gas_mute_forwarding_is_kind_and_tag_scoped() {
+        let (wallet, _mint, url, _dir, server) = cashu::tests::fixture(CurrencyUnit::Sat, 0).await;
+        let mut config: Config = toml::from_str(include_str!("../gas.toml")).unwrap();
+        config.fee.mints = vec![url];
+        config.kinds = Some(vec![4]);
+        config.stamp.as_mut().unwrap().enabled = false;
+        let handler = Handler {
+            state: Arc::new(State {
+                config,
+                wallet,
+                limiter: LimiterState::with_capacity(10),
+                metrics: flume::unbounded(),
+                events: tokio::sync::broadcast::channel(10),
+            }),
+        };
+        let mut sub = handler.state.events.0.subscribe();
+        let cases: &[(u64, &[&[&str]], bool)] = &[
+            (1059, &[&["mute", "1"]], true),
+            (1059, &[], false),
+            (1059, &[&["Mute", "1"]], false),
+            (1059, &[&["mute", " 1"]], false),
+            (1059, &[&["mute", "1", "extra"]], false),
+            (1059, &[&["mute", "1"], &["mute"]], false),
+            (1059, &[&["mute", "1"], &["mute", "1"]], false),
+            (1, &[&["mute", "1"]], false),
+            (u64::from(u32::MAX) + 1 + 1059, &[&["mute", "1"]], false),
+        ];
+        for &(kind, tags, mute) in cases {
+            let mut request = request(kind, None);
+            let event = request.event.as_mut().unwrap();
+            event
+                .tags
+                .extend(tags.iter().map(|values| ga::event::TagEntry {
+                    values: values.iter().map(|value| (*value).to_owned()).collect(),
+                }));
+            let reply = handler
+                .event_admit(tonic::Request::new(request))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(reply.decision, 1);
+            let batch = sub.try_recv().unwrap();
+            assert_eq!(batch.items.len(), 1);
+            let info = &batch.items[0];
+            assert_eq!(info.id, "07".repeat(32));
+            assert_eq!(info.to, ["recipient"]);
+            assert_eq!(info.kind, Some(kind.min(u64::from(u32::MAX)) as u32));
+            assert_eq!(info.mute, Some(mute), "kind {kind}, tags {tags:?}");
+        }
+        server.abort();
     }
     #[tokio::test]
     async fn gas_requires_confirmed_payment_preserves_free_kinds_and_subscription() {
