@@ -20,7 +20,7 @@ use ga::{
 };
 use gas::{
     subscription_server::{Subscription, SubscriptionServer},
-    EventInfo, EventInfos, EventsRequest,
+    EventInfo, EventInfos, EventTag, EventTags, EventsRequest,
 };
 use metrics::{LimiterState, Metric, MetricsMpmc};
 use std::sync::Arc;
@@ -104,7 +104,13 @@ impl Handler {
             if !conf.enabled {
                 return deny("payment admission unavailable");
             }
-            match self.state.wallet.status(id.clone(), conf.timeout_ms).await {
+            let status = match self.state.wallet.admission_status(&id).await {
+                Ok(Some(false)) if !conf.batch.enabled => {
+                    self.state.wallet.status(id.clone(), conf.timeout_ms).await
+                }
+                local => local,
+            };
+            match status {
                 Ok(Some(true)) => {
                     return EventReply {
                         decision: 1,
@@ -133,6 +139,22 @@ impl Handler {
             let ip = request.ip_addr();
             if self.state.limiter.cashu_failed_check(ip, &conf.limits) {
                 return deny("payment rate limit exceeded");
+            }
+            if conf.batch.enabled {
+                if self
+                    .state
+                    .wallet
+                    .enqueue(id, parsed, price, &conf.batch)
+                    .await
+                    .is_err()
+                {
+                    self.state.limiter.cashu_failed_count(ip, &conf.limits);
+                    return deny("payment admission unavailable; retry the same event");
+                }
+                return EventReply {
+                    decision: 1,
+                    message: None,
+                };
             }
             let start = std::time::Instant::now();
             match self
@@ -182,6 +204,18 @@ impl Authorization for Handler {
                         items: vec![EventInfo {
                             id: faster_hex::hex_string(&event.id),
                             to: tag.values[1..].to_vec(),
+                            // Keep out-of-range relay kinds from wrapping to a valid Nostr kind.
+                            kind: Some(u32::try_from(event.kind).unwrap_or(u32::MAX)),
+                            mute: Some(is_muted_gift_wrap(event)),
+                            tags: Some(EventTags {
+                                entries: event
+                                    .tags
+                                    .iter()
+                                    .map(|tag| EventTag {
+                                        values: tag.values.clone(),
+                                    })
+                                    .collect(),
+                            }),
                         }],
                     });
                 }
@@ -189,6 +223,19 @@ impl Authorization for Handler {
         }
         Ok(tonic::Response::new(reply))
     }
+}
+
+fn is_muted_gift_wrap(event: &ga::Event) -> bool {
+    if event.kind != 1059 {
+        return false;
+    }
+
+    let mut mute_tags = event
+        .tags
+        .iter()
+        .map(|tag| tag.values.as_slice())
+        .filter(|values| values.first().is_some_and(|name| name == "mute"));
+    matches!(mute_tags.next(), Some([_, value]) if value == "1") && mute_tags.next().is_none()
 }
 
 #[allow(clippy::result_large_err)] // tonic requires Status as the stream error
@@ -239,10 +286,84 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn gas_mute_forwarding_is_kind_and_tag_scoped() {
+        let (wallet, _mint, url, _dir, server) = cashu::tests::fixture(CurrencyUnit::Sat, 0).await;
+        let mut config: Config = toml::from_str(include_str!("../gas.toml")).unwrap();
+        config.fee.mints = vec![url];
+        config.kinds = Some(vec![4]);
+        config.stamp.as_mut().unwrap().enabled = false;
+        let handler = Handler {
+            state: Arc::new(State {
+                config,
+                wallet,
+                limiter: LimiterState::with_capacity(10),
+                metrics: flume::unbounded(),
+                events: tokio::sync::broadcast::channel(10),
+            }),
+        };
+        let mut sub = handler.state.events.0.subscribe();
+        let cases: &[(u64, &[&[&str]], bool)] = &[
+            (1059, &[&["mute", "1"]], true),
+            (
+                1059,
+                &[
+                    &["future", "", "é"],
+                    &[],
+                    &["mute", "1"],
+                    &["future", "", "é"],
+                ],
+                true,
+            ),
+            (1059, &[], false),
+            (1059, &[&["Mute", "1"]], false),
+            (1059, &[&["mute", " 1"]], false),
+            (1059, &[&["mute", "1", "extra"]], false),
+            (1059, &[&["mute", "1"], &["mute"]], false),
+            (1059, &[&["mute", "1"], &["mute", "1"]], false),
+            (1, &[&["mute", "1"]], false),
+            (u64::from(u32::MAX) + 1 + 1059, &[&["mute", "1"]], false),
+        ];
+        for &(kind, tags, mute) in cases {
+            let mut request = request(kind, None);
+            let event = request.event.as_mut().unwrap();
+            event
+                .tags
+                .extend(tags.iter().map(|values| ga::event::TagEntry {
+                    values: values.iter().map(|value| (*value).to_owned()).collect(),
+                }));
+            let expected_tags = event.tags.clone();
+            let reply = handler
+                .event_admit(tonic::Request::new(request))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(reply.decision, 1);
+            let batch = sub.try_recv().unwrap();
+            assert_eq!(batch.items.len(), 1);
+            let info = &batch.items[0];
+            assert_eq!(info.id, "07".repeat(32));
+            assert_eq!(info.to, ["recipient"]);
+            assert_eq!(info.kind, Some(kind.min(u64::from(u32::MAX)) as u32));
+            assert_eq!(info.mute, Some(mute), "kind {kind}");
+            let forwarded = info.tags.as_ref().unwrap();
+            assert_eq!(forwarded.entries.len(), expected_tags.len());
+            for (index, (actual, expected)) in
+                forwarded.entries.iter().zip(&expected_tags).enumerate()
+            {
+                assert!(
+                    actual.values == expected.values,
+                    "forwarded tag differs at index {index}"
+                );
+            }
+        }
+        server.abort();
+    }
+    #[tokio::test]
     async fn gas_requires_confirmed_payment_preserves_free_kinds_and_subscription() {
         for unit in [CurrencyUnit::Sat, CurrencyUnit::custom("stamp")] {
             let (wallet, mint, url, _dir, server) = cashu::tests::fixture(unit.clone(), 0).await;
             let mut config: Config = toml::from_str(include_str!("../gas.toml")).unwrap();
+            config.batch.enabled = false;
             config.fee.mints = vec![url.clone()];
             config.stamp.as_mut().unwrap().mint = url.clone();
             let state = Arc::new(State {
@@ -283,6 +404,126 @@ mod tests {
             server.abort();
         }
     }
+    #[tokio::test]
+    async fn batched_handler_permits_new_and_replay_during_stalled_swap_and_notifies_subscribers() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        let (wallet, mint, url, _dir, server) = cashu::tests::fixture(CurrencyUnit::Sat, 0).await;
+        let mut config: Config = toml::from_str(include_str!("../gas.toml")).unwrap();
+        config.batch.size = 1;
+        config.fee.mints = vec![url.clone()];
+        let worker = wallet.start_batch_worker(config.batch.clone());
+        let h = Handler {
+            state: Arc::new(State {
+                config,
+                wallet,
+                limiter: LimiterState::with_capacity(10),
+                metrics: flume::unbounded(),
+                events: tokio::sync::broadcast::channel(10),
+            }),
+        };
+        let mut sub = h.state.events.0.subscribe();
+        mint.mode.store(8, Ordering::SeqCst);
+        let first = request(4, Some(mint.token(&url, 1)));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if h.event_admit(tonic::Request::new(first.clone()))
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .decision
+                    == 1
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            while mint.requests.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        sub.try_recv().unwrap();
+        let mut second = request(4, Some(mint.token(&url, 1)));
+        second.event.as_mut().unwrap().id = vec![8; 32];
+        tokio::time::timeout(Duration::from_millis(500), async {
+            for r in [request(4, None), second] {
+                let reply = h
+                    .event_admit(tonic::Request::new(r))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(reply.decision, 1);
+                sub.try_recv().unwrap();
+            }
+        })
+        .await
+        .expect("Handler admission waited for stalled wallet network");
+        assert_eq!(mint.requests.load(Ordering::SeqCst), 1);
+        mint.mode.store(0, Ordering::SeqCst);
+        mint.release_swap.notify_one();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            h.state.wallet.confirmed(&"07".repeat(32)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        worker.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn disabled_batch_mode_replays_terminal_accepted_failure_without_new_charge() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        let (wallet, mint, url, _dir, server) = cashu::tests::fixture(CurrencyUnit::Sat, 0).await;
+        let mut config: Config = toml::from_str(include_str!("../gas.toml")).unwrap();
+        config.batch.size = 1;
+        config.fee.mints = vec![url.clone()];
+        let worker = wallet.start_batch_worker(config.batch.clone());
+        let mut h = Handler {
+            state: Arc::new(State {
+                config,
+                wallet,
+                limiter: LimiterState::with_capacity(10),
+                metrics: flume::unbounded(),
+                events: tokio::sync::broadcast::channel(10),
+            }),
+        };
+        let mut bad = mint.proof(1);
+        bad.c = mint.proof(1).c;
+        let token = cdk::nuts::Token::new(url, vec![bad], None, CurrencyUnit::Sat).to_string();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if h.admit(&request(4, Some(token.clone()))).await.decision == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            loop {
+                if h.state
+                    .wallet
+                    .initialize_batch(&config::BatchConfig::default())
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        worker.abort();
+        Arc::get_mut(&mut h.state).unwrap().config.batch.enabled = false;
+        let attempts = mint.requests.load(Ordering::SeqCst);
+        assert_eq!(h.admit(&request(4, None)).await.decision, 1);
+        assert_eq!(mint.requests.load(Ordering::SeqCst), attempts);
+        server.abort();
+    }
+
     #[tokio::test]
     async fn malformed_missing_disabled_and_pending_bypass_are_denied() {
         let (wallet, _mint, _url, _dir, server) = cashu::tests::fixture(CurrencyUnit::Sat, 0).await;
@@ -372,3 +613,7 @@ mod transport_tests {
         mint_server.abort();
     }
 }
+
+#[cfg(test)]
+#[path = "gas_tags_tests.rs"]
+mod gas_tags_tests;
