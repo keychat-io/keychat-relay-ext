@@ -17,4 +17,6 @@ message EventInfos { repeated EventInfo items = 1; }
 message EventInfo {
   string id = 1;
   repeated string to = 2;
+  optional uint32 kind = 3;
+  optional bool mute = 4;
 }

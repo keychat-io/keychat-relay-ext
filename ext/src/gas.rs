@@ -244,13 +244,19 @@ impl Authorization for Handler {
         }
 
         if reply.as_ref().map(|r| r.decision == 1).unwrap() {
-            if let Some(p) = &event_p {
+            if let Some((event, p)) = eventr.event.as_ref().zip(event_p) {
                 let to = p.values[1..].to_owned();
                 self.state
                     .events
                     .0
                     .send(EventInfos {
-                        items: vec![EventInfo { id, to }],
+                        items: vec![EventInfo {
+                            id,
+                            to,
+                            // Keep out-of-range relay kinds from wrapping to a valid Nostr kind.
+                            kind: Some(u32::try_from(event.kind).unwrap_or(u32::MAX)),
+                            mute: Some(is_muted_gift_wrap(event)),
+                        }],
                     })
                     .map_err(|e| error!("send event info failed: {}", e))
                     .ok();
@@ -259,6 +265,19 @@ impl Authorization for Handler {
 
         Ok(tonic::Response::new(reply.unwrap()))
     }
+}
+
+fn is_muted_gift_wrap(event: &ga::Event) -> bool {
+    if event.kind != 1059 {
+        return false;
+    }
+
+    let mut mute_tags = event
+        .tags
+        .iter()
+        .map(|tag| tag.values.as_slice())
+        .filter(|values| values.first().is_some_and(|name| name == "mute"));
+    matches!(mute_tags.next(), Some([_, value]) if value == "1") && mute_tags.next().is_none()
 }
 
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
@@ -294,3 +313,7 @@ impl Subscription for Handler {
         Ok(tonic::Response::new(map))
     }
 }
+
+#[cfg(test)]
+#[path = "gas_tests.rs"]
+mod tests;
