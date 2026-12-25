@@ -74,7 +74,17 @@ async fn event_admit_forwards_mute_metadata_on_the_existing_subscription() {
 
     let cases: &[(u64, &[&[&str]], bool)] = &[
         (1059, &[&["mute", "1"]], true),
-        (1059, &[&[], &["Mute", "1"], &["mute", "1"]], true),
+        (
+            1059,
+            &[
+                &["future", "", "é"],
+                &[],
+                &["Mute", "1"],
+                &["mute", "1"],
+                &["future", "", "é"],
+            ],
+            true,
+        ),
         (1, &[&["mute", "1"]], false),
         (u64::from(u32::MAX) + 1 + 1059, &[&["mute", "1"]], false),
         (1059, &[], false),
@@ -105,7 +115,19 @@ async fn event_admit_forwards_mute_metadata_on_the_existing_subscription() {
         assert_eq!(info.id, "07".repeat(32));
         assert_eq!(info.to, ["first", "second"]);
         assert_eq!(info.kind, Some(kind.min(u64::from(u32::MAX)) as u32));
-        assert_eq!(info.mute, Some(mute), "kind {kind}, tags {mute_tags:?}");
+        assert_eq!(info.mute, Some(mute), "kind {kind}");
+        let forwarded = info.tags.as_ref().unwrap();
+        assert_eq!(forwarded.entries.len(), tags.len());
+        for (index, (actual, expected)) in forwarded.entries.iter().zip(&tags).enumerate() {
+            assert!(
+                actual
+                    .values
+                    .iter()
+                    .map(String::as_str)
+                    .eq(expected.iter().copied()),
+                "forwarded tag differs at index {index}"
+            );
+        }
     }
 
     for (event, decision) in [
@@ -152,6 +174,7 @@ fn subscription_event_info_preserves_wire_compatibility_and_presence() {
     assert_eq!(batch.items[0].to, legacy.items[0].to);
     assert_eq!(batch.items[0].kind, None);
     assert_eq!(batch.items[0].mute, None);
+    assert!(batch.items[0].tags.is_none());
 
     for (kind, mute) in [(1059, true), (0, false)] {
         batch.items[0].kind = Some(kind);

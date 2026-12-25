@@ -25,7 +25,7 @@ pub mod gas;
 
 use futures::StreamExt;
 use gas::subscription_server::{Subscription, SubscriptionServer};
-use gas::{EventInfo, EventInfos, EventsRequest};
+use gas::{EventInfo, EventInfos, EventTag, EventTags, EventsRequest};
 
 pub mod config;
 use config::Config;
@@ -256,6 +256,15 @@ impl Authorization for Handler {
                             // Keep out-of-range relay kinds from wrapping to a valid Nostr kind.
                             kind: Some(u32::try_from(event.kind).unwrap_or(u32::MAX)),
                             mute: Some(is_muted_gift_wrap(event)),
+                            tags: Some(EventTags {
+                                entries: event
+                                    .tags
+                                    .iter()
+                                    .map(|tag| EventTag {
+                                        values: tag.values.clone(),
+                                    })
+                                    .collect(),
+                            }),
                         }],
                     })
                     .map_err(|e| error!("send event info failed: {}", e))
@@ -317,3 +326,7 @@ impl Subscription for Handler {
 #[cfg(test)]
 #[path = "gas_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "gas_tags_tests.rs"]
+mod gas_tags_tests;
