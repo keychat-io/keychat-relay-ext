@@ -19,4 +19,10 @@ message EventInfo {
   repeated string to = 2;
   optional uint32 kind = 3;
   optional bool mute = 4;
+  // Present when the producer forwards the complete outer tag array.
+  EventTags tags = 5;
 }
+
+message EventTags { repeated EventTag entries = 1; }
+
+message EventTag { repeated string values = 1; }
