@@ -20,6 +20,10 @@ pub struct EventInfo {
     pub id: ::prost::alloc::string::String,
     #[prost(string, repeated, tag = "2")]
     pub to: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(uint32, optional, tag = "3")]
+    pub kind: ::core::option::Option<u32>,
+    #[prost(bool, optional, tag = "4")]
+    pub mute: ::core::option::Option<bool>,
 }
 /// Generated server implementations.
 pub mod subscription_server {
