@@ -1,4 +1,4 @@
-use super::gas::{EventInfos, EventTag, EventTags};
+use super::gas::{EventInfo, EventInfos, EventTag, EventTags};
 use prost::Message;
 
 #[derive(Clone, PartialEq, Message)]
@@ -46,4 +46,50 @@ fn subscription_tags_preserve_presence_and_previous_wire_fields() {
             previous
         );
     }
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct PreviousTaggedEventInfo {
+    #[prost(string, tag = "1")]
+    id: String,
+    #[prost(string, repeated, tag = "2")]
+    to: Vec<String>,
+    #[prost(uint32, optional, tag = "3")]
+    kind: Option<u32>,
+    #[prost(bool, optional, tag = "4")]
+    mute: Option<bool>,
+    #[prost(message, optional, tag = "5")]
+    tags: Option<EventTags>,
+}
+
+#[test]
+fn subscription_author_is_raw_field_six_and_preserves_previous_wire_fields() {
+    let previous = PreviousTaggedEventInfo {
+        id: "id".into(),
+        to: vec!["recipient".into()],
+        kind: Some(1059),
+        mute: Some(true),
+        tags: Some(EventTags {
+            entries: vec![EventTag {
+                values: vec!["p".into(), "recipient".into()],
+            }],
+        }),
+    };
+    let old_wire = previous.encode_to_vec();
+    let mut info = EventInfo::decode(old_wire.as_slice()).unwrap();
+    assert_eq!(info.author_pubkey, None);
+    assert_eq!(info.encode_to_vec(), old_wire);
+
+    let author: Vec<u8> = (0xe0..=0xff).collect();
+    let mut expected_wire = old_wire;
+    expected_wire.extend([0x32, 32]); // Field 6, length-delimited, 32 bytes.
+    expected_wire.extend(&author);
+    info.author_pubkey = Some(author);
+    let wire = info.encode_to_vec();
+    assert_eq!(wire, expected_wire);
+    assert_eq!(EventInfo::decode(wire.as_slice()).unwrap(), info);
+    assert_eq!(
+        PreviousTaggedEventInfo::decode(wire.as_slice()).unwrap(),
+        previous
+    );
 }

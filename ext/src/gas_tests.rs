@@ -29,7 +29,7 @@ fn event(kind: u64, tags: &[&[&str]]) -> ga::Event {
 }
 
 #[tokio::test]
-async fn event_admit_forwards_mute_metadata_on_the_existing_subscription() {
+async fn event_admit_forwards_outer_metadata_on_the_existing_subscription() {
     let config = toml::from_str(
         r#"
         listen = "127.0.0.1:0"
@@ -72,6 +72,8 @@ async fn event_admit_forwards_mute_metadata_on_the_existing_subscription() {
         .unwrap()
         .into_inner();
 
+    let author = vec![0x8f; 32];
+    let auth_pubkey = vec![0x42; 32];
     let cases: &[(u64, &[&[&str]], bool)] = &[
         (1059, &[&["mute", "1"]], true),
         (
@@ -81,6 +83,10 @@ async fn event_admit_forwards_mute_metadata_on_the_existing_subscription() {
                 &[],
                 &["Mute", "1"],
                 &["mute", "1"],
+                &[
+                    "push_filter",
+                    "5d5e1838db231f09e817d448aed85a32187d46a2e489063caebb720f71729df5",
+                ],
                 &["future", "", "é"],
             ],
             true,
@@ -100,9 +106,12 @@ async fn event_admit_forwards_mute_metadata_on_the_existing_subscription() {
     for &(kind, mute_tags, mute) in cases {
         let mut tags = vec![&["p"][..], &["p", "first", "second"], &["p", "ignored"]];
         tags.extend_from_slice(mute_tags);
+        let mut event = event(kind, &tags);
+        event.pubkey = author.clone();
         let reply = handler
             .event_admit(request(EventRequest {
-                event: Some(event(kind, &tags)),
+                event: Some(event),
+                auth_pubkey: Some(auth_pubkey.clone()),
                 ..Default::default()
             }))
             .await
@@ -116,6 +125,10 @@ async fn event_admit_forwards_mute_metadata_on_the_existing_subscription() {
         assert_eq!(info.to, ["first", "second"]);
         assert_eq!(info.kind, Some(kind.min(u64::from(u32::MAX)) as u32));
         assert_eq!(info.mute, Some(mute), "kind {kind}");
+        assert_eq!(
+            info.author_pubkey.as_deref(),
+            (kind == 1059).then_some(author.as_slice())
+        );
         let forwarded = info.tags.as_ref().unwrap();
         assert_eq!(forwarded.entries.len(), tags.len());
         for (index, (actual, expected)) in forwarded.entries.iter().zip(&tags).enumerate() {
@@ -128,6 +141,23 @@ async fn event_admit_forwards_mute_metadata_on_the_existing_subscription() {
                 "forwarded tag differs at index {index}"
             );
         }
+    }
+
+    for len in [0, 31, 33, 64] {
+        let mut event = event(1059, &[&["p", "recipient"]]);
+        event.pubkey = vec![b'a'; len];
+        let reply = handler
+            .event_admit(request(EventRequest {
+                event: Some(event),
+                auth_pubkey: Some(auth_pubkey.clone()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(reply.decision, 1);
+        let batch = events.next().now_or_never().unwrap().unwrap().unwrap();
+        assert_eq!(batch.items[0].author_pubkey, None, "key length {len}");
     }
 
     for (event, decision) in [
@@ -175,10 +205,12 @@ fn subscription_event_info_preserves_wire_compatibility_and_presence() {
     assert_eq!(batch.items[0].kind, None);
     assert_eq!(batch.items[0].mute, None);
     assert!(batch.items[0].tags.is_none());
+    assert!(batch.items[0].author_pubkey.is_none());
 
     for (kind, mute) in [(1059, true), (0, false)] {
         batch.items[0].kind = Some(kind);
         batch.items[0].mute = Some(mute);
+        batch.items[0].author_pubkey = (kind == 1059).then(|| vec![0xab; 32]);
         let wire = batch.encode_to_vec();
         assert_eq!(EventInfos::decode(wire.as_slice()).unwrap(), batch);
         assert_eq!(LegacyEventInfos::decode(wire.as_slice()).unwrap(), legacy);
