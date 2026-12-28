@@ -265,6 +265,8 @@ impl Authorization for Handler {
                                     })
                                     .collect(),
                             }),
+                            author_pubkey: (event.kind == 1059 && event.pubkey.len() == 32)
+                                .then(|| event.pubkey.clone()),
                         }],
                     })
                     .map_err(|e| error!("send event info failed: {}", e))
