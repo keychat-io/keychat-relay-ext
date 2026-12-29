@@ -147,7 +147,7 @@ recovery material. Already confirmed receipts remain idempotent. Malformed
 bindings or unrelated local operation evidence are denied for operator review.
 Do not delete claims, remove transactions or edit paid flags to bypass this.
 
-If CDK removes a saga after empty restore, the receiver keeps its custody
+If CDK removes a saga after empty restore, the synchronous receiver keeps its custody
 requirement and denies that event until missing outputs are restored by
 controlled wallet recovery. This branch still does not implement a general
 operator restore command. There are no automatic refunds, balance merges,
@@ -157,7 +157,11 @@ replay must remain safe; monitor database growth.
 The gas template now enables durable early admission and background merged batch
 collection; see [gas batch admission](gas-batch-admission.md). Its permit means
 accepted/reserved, and can precede collection. With batching omitted/disabled,
-the synchronous rules above still require collected payment. Neither mode proves
+new events still require collected payment. A previously admitted event keeps
+its permit even if GAS later sets aside its batch for manual review. A review
+record preserves the unpaid status and proof claims in the same database.
+See [missing wallet outputs](gas-batch-admission.md#missing-wallet-outputs)
+for the evidence required to release queue capacity. Neither mode proves
 relay storage or provides a cross-service atomic commit or refund. Do not roll a
 database containing asynchronous batch records back to an older binary.
 

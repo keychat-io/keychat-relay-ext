@@ -37,6 +37,7 @@ pub enum CrashPoint {
     AfterManifest,
     AfterAssignment,
     BeforeMemberPaid,
+    AfterQuarantine,
 }
 pub struct FaultDatabase {
     inner: DynDatabase,
@@ -325,6 +326,10 @@ impl WalletDatabase<Error> for FaultDatabase {
         self.inner
             .kv_write(primary_namespace, secondary_namespace, key, value)
             .await?;
+        if primary_namespace == super::batch::QUARANTINE_NS && self.hit(CrashPoint::AfterQuarantine)
+        {
+            return Err(Self::crash());
+        }
         if primary_namespace == super::NS && secondary_namespace != "proof-claims" {
             let receipt: super::Receipt = serde_json::from_slice(value)?;
             if (receipt.members.is_some() && self.hit(CrashPoint::AfterManifest))

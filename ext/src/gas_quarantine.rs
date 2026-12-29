@@ -1,0 +1,201 @@
+//! Durable review records for completed CDK receives without evidence of custody.
+use super::*;
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Reason {
+    SpentInputsMissingCustody,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct BatchQuarantine {
+    reason: Reason,
+    batch_id: String,
+    receipt_fingerprint: String,
+    transaction_id: String,
+    saga_id: String,
+    net_amount: u64,
+    observed_at: u64,
+}
+
+impl BatchQuarantine {
+    fn validate(&self, batch: &Receipt) -> anyhow::Result<()> {
+        let saga_id = self.saga_id.parse()?;
+        ensure!(
+            batch.members.is_some()
+                && !batch.paid
+                && batch.failure.is_none()
+                && batch.recovery_attempted
+                && batch
+                    .recovery_outputs
+                    .as_ref()
+                    .is_some_and(|ys| !ys.is_empty())
+                && self.batch_id == batch.event
+                && self.receipt_fingerprint == batch.fingerprint
+                && self.transaction_id == TransactionId::from_saga_id(saga_id).to_string()
+                && batch
+                    .transaction_id
+                    .as_ref()
+                    .is_none_or(|id| id == &self.transaction_id)
+                && (batch.price..=batch.amount).contains(&self.net_amount),
+            "invalid gas batch quarantine record"
+        );
+        Ok(())
+    }
+
+    pub(super) fn alert(&self, batch: &Receipt, pending: usize) {
+        let reference = self
+            .batch_id
+            .strip_prefix("gas_batch_")
+            .and_then(|id| id.get(..12))
+            .unwrap_or("invalid");
+        error!(
+            batch_ref = %reference,
+            unit = %batch.unit,
+            amount = self.net_amount,
+            members = batch.members.as_ref().unwrap().len(),
+            pending,
+            reason = "spent_inputs_missing_custody",
+            "gas batch quarantined for manual review"
+        );
+    }
+}
+
+impl CashuWallet {
+    pub(in crate::cashu) async fn batch_is_quarantined(
+        &self,
+        batch: &Receipt,
+    ) -> anyhow::Result<bool> {
+        let Some(bytes) = self
+            .db
+            .kv_read(QUARANTINE_NS, &self.scope, &batch.event)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let record: BatchQuarantine = serde_json::from_slice(&bytes)?;
+        record.validate(batch)?;
+        Ok(true)
+    }
+
+    pub(super) async fn save_batch_quarantine(
+        &self,
+        record: &BatchQuarantine,
+    ) -> anyhow::Result<()> {
+        self.db
+            .kv_write(
+                QUARANTINE_NS,
+                &self.scope,
+                &record.batch_id,
+                &serde_json::to_vec(record)?,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Runs under the receive gate after an unresolved, error-free reconciliation.
+    /// An old CDK Completed row cannot attest to what `/restore` returned.
+    pub(super) async fn batch_quarantine_evidence(
+        &self,
+        batch: &Receipt,
+    ) -> anyhow::Result<Option<BatchQuarantine>> {
+        let Some(members) = &batch.members else {
+            return Ok(None);
+        };
+        let Some(expected) = &batch.recovery_outputs else {
+            return Ok(None);
+        };
+        if batch.paid || batch.failure.is_some() || !batch.recovery_attempted || expected.is_empty()
+        {
+            return Ok(None);
+        }
+        let related = self.related_transactions(batch).await?;
+        let [tx] = related.as_slice() else {
+            return Ok(None);
+        };
+        if !self.exact_receive_transaction(batch, tx) || tx.status != TransactionStatus::Completed {
+            return Ok(None);
+        }
+        self.validate_transaction_binding(batch, tx)?;
+        let Some(saga_id) = tx.saga_id else {
+            return Ok(None);
+        };
+        if tx.id() != TransactionId::from_saga_id(saga_id) {
+            return Ok(None);
+        }
+        let net_amount = u64::from(tx.amount);
+        if net_amount == 0 || !(batch.price..=batch.amount).contains(&net_amount) {
+            return Ok(None);
+        }
+
+        let mut output_ys = HashSet::with_capacity(expected.len());
+        let mut expected_amount = 0u64;
+        for (y, amount) in expected {
+            let key: PublicKey = y.parse()?;
+            if key.to_string() != *y
+                || !output_ys.insert(key)
+                || batch.input_ys.binary_search(y).is_ok()
+                || *amount == 0
+            {
+                return Ok(None);
+            }
+            expected_amount = expected_amount
+                .checked_add(*amount)
+                .ok_or_else(|| anyhow!("recovery amount overflow"))?;
+        }
+        if expected_amount != net_amount
+            || !self.db.get_incomplete_sagas().await?.is_empty()
+            || self.db.get_saga(&saga_id).await?.is_some()
+            || !self.db.get_reserved_proofs(&saga_id).await?.is_empty()
+        {
+            return Ok(None);
+        }
+        let input_ys = tx.ys.clone();
+        let local_ys = input_ys.iter().copied().chain(output_ys).collect();
+        if !self.db.get_proofs_by_ys(local_ys).await?.is_empty() {
+            return Ok(None);
+        }
+        for id in members {
+            let member = self
+                .load(id)
+                .await?
+                .ok_or_else(|| anyhow!("missing member"))?;
+            if member.batch_id.as_ref() != Some(&batch.event)
+                || member.paid
+                || member.failure.is_some()
+                || member.transaction_id.is_some()
+                || member.recovery_attempted
+                || member.recovery_outputs.is_some()
+            {
+                return Ok(None);
+            }
+        }
+
+        let response = self
+            .check_mint_proof_states(&batch.mint, &batch.unit, input_ys)
+            .await?;
+        let mut returned = Vec::with_capacity(response.states.len());
+        for proof in response.states {
+            if proof.state != State::Spent {
+                return Ok(None);
+            }
+            returned.push(proof.y.to_string());
+        }
+        returned.sort_unstable();
+        if returned != batch.input_ys {
+            return Ok(None);
+        }
+
+        let record = BatchQuarantine {
+            reason: Reason::SpentInputsMissingCustody,
+            batch_id: batch.event.clone(),
+            receipt_fingerprint: batch.fingerprint.clone(),
+            transaction_id: tx.id().to_string(),
+            saga_id: saga_id.to_string(),
+            net_amount,
+            observed_at: now(),
+        };
+        record.validate(batch)?;
+        Ok(Some(record))
+    }
+}

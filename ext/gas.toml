@@ -7,6 +7,8 @@ enabled = true
 listen = "127.0.0.1:2001"
 database = "gas.cdk018.sqlite"
 seed_env = "KEYCHAT_CASHU_MNEMONIC"
+# Batch mode applies this to each Mint HTTP attempt, capped at 30 seconds.
+# Waiting for a rate-limit slot has its own budget.
 timeout_ms = 10000
 allow_free = false
 allow_pending = false

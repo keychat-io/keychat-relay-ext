@@ -2,8 +2,13 @@
 use crate::config::{Config, InputLimits};
 use cdk::{
     mint_url::MintUrl,
-    nuts::{CurrencyUnit, PreMintSecrets, Proofs, PublicKey, State, Token},
-    wallet::{BaseHttpClient, HttpClient, MintConnector, ReceiveOptions, WalletBuilder},
+    nuts::{
+        CheckStateRequest, CheckStateResponse, CurrencyUnit, PreMintSecrets, Proofs, PublicKey,
+        State, Token,
+    },
+    wallet::{
+        BaseHttpClient, HttpClient, MintConnector, RateLimitConfig, ReceiveOptions, WalletBuilder,
+    },
     Wallet,
 };
 use cdk_common::{
@@ -37,6 +42,7 @@ pub struct CashuWallet {
     pub db: Database,
     history: Option<history::TransactionHistory>,
     wallets: BTreeMap<(String, String), Wallet>,
+    batch_mint_transports: BTreeMap<(String, String), batch_transport::BatchMintTransport>,
     gate: Mutex<()>,
     workers: Arc<Semaphore>,
     scope: String,
@@ -44,6 +50,7 @@ pub struct CashuWallet {
     _lock: File,
     registration: Mutex<batch::Registration>,
     batch_wake: tokio::sync::Notify,
+    batch_health: Arc<batch::BatchHealth>,
     input_limits: InputLimits,
 }
 #[derive(Debug)]
@@ -244,7 +251,14 @@ impl CashuWallet {
         );
         let mnemonic =
             bip39::Mnemonic::from_str(&words).map_err(|_| anyhow!("invalid wallet mnemonic"))?;
-        let seed = Zeroizing::new(mnemonic.to_seed(""));
+        Self::new_with_seed(conf, gas, Zeroizing::new(mnemonic.to_seed(""))).await
+    }
+
+    async fn new_with_seed(
+        conf: &Config,
+        gas: bool,
+        seed: Zeroizing<[u8; 64]>,
+    ) -> anyhow::Result<Arc<Self>> {
         let scope = if gas {
             conf.relay_scope
                 .clone()
@@ -274,34 +288,48 @@ impl CashuWallet {
             }
         }
         let mut wallets = BTreeMap::new();
+        let mut batch_mint_transports = BTreeMap::new();
         for (mint, unit) in rules {
+            let key = (mint.to_string(), unit.to_string());
             let mut builder = WalletBuilder::new()
                 .mint_url(mint.clone())
                 .unit(unit.clone())
                 .seed(*seed)
                 .localstore(db.clone());
-            if gas
-                && conf.batch.enabled
-                && conf
+            if gas && conf.batch.enabled {
+                let budget = if conf
                     .stamp
                     .as_ref()
-                    .is_some_and(|s| s.enabled && s.mint == mint && s.unit == unit.to_string())
-            {
-                builder = builder.with_rate_limiting_config(
-                    cdk::wallet::RateLimitConfig::try_new(
+                    .is_some_and(|s| s.enabled && s.mint == mint && s.unit == key.1)
+                {
+                    RateLimitConfig::try_new(
                         conf.batch.stamp_burst,
                         conf.batch.stamp_requests_per_minute,
                     )
-                    .ok_or_else(|| anyhow!("invalid stamp rate budget"))?,
-                );
+                    .ok_or_else(|| anyhow!("invalid stamp rate budget"))?
+                } else {
+                    RateLimitConfig::default()
+                };
+                let transport = batch_transport::BatchMintTransport::new(Duration::from_millis(
+                    conf.timeout_ms,
+                ))
+                .with_budget(budget, db.clone());
+                builder = builder
+                    .without_rate_limiting()
+                    .client(BaseHttpClient::with_transport(
+                        mint.clone(),
+                        transport.clone(),
+                        None,
+                    ));
+                batch_mint_transports.insert(key.clone(), transport);
             }
-            let w = builder.build()?;
-            wallets.insert((mint.to_string(), unit.to_string()), w);
+            wallets.insert(key, builder.build()?);
         }
         let this = Arc::new(Self {
             db,
             history,
             wallets,
+            batch_mint_transports,
             gate: Mutex::new(()),
             workers: Arc::new(Semaphore::new(MAX_PAYMENT_WORKERS)),
             scope: hash(&[scope.as_bytes()]),
@@ -309,6 +337,7 @@ impl CashuWallet {
             _lock: lock,
             registration: Mutex::new(batch::Registration::default()),
             batch_wake: tokio::sync::Notify::new(),
+            batch_health: Arc::default(),
             input_limits: conf.input.clone(),
         });
         // Reconcile only known intents. No background balance merges, outgoing
@@ -343,6 +372,34 @@ impl CashuWallet {
         self.wallets
             .get(&(mint.to_string(), unit.to_string()))
             .ok_or_else(|| anyhow!("mint/unit is not allow-listed"))
+    }
+    fn batch_mint_transport(
+        &self,
+        mint: &MintUrl,
+        unit: &CurrencyUnit,
+    ) -> Option<&batch_transport::BatchMintTransport> {
+        self.batch_mint_transports
+            .get(&(mint.to_string(), unit.to_string()))
+    }
+
+    async fn check_mint_proof_states(
+        &self,
+        mint: &MintUrl,
+        unit: &CurrencyUnit,
+        ys: Vec<PublicKey>,
+    ) -> anyhow::Result<CheckStateResponse> {
+        let request = CheckStateRequest { ys };
+        Ok(
+            if let Some(transport) = self.batch_mint_transport(mint, unit) {
+                BaseHttpClient::with_transport(mint.clone(), transport.clone(), None)
+                    .post_check_state(request)
+                    .await?
+            } else {
+                HttpClient::new(mint.clone(), None)
+                    .post_check_state(request)
+                    .await?
+            },
+        )
     }
     async fn load(&self, event: &str) -> anyhow::Result<Option<Receipt>> {
         let Some(bytes) = self.db.kv_read(NS, &self.scope, event).await? else {
@@ -819,6 +876,9 @@ impl CashuWallet {
         let Some(mut r) = self.load(event).await? else {
             return Ok(false);
         };
+        if r.members.is_some() && self.batch_is_quarantined(&r).await? {
+            return Ok(false);
+        }
         if r.paid {
             return Ok(true);
         }
@@ -892,11 +952,8 @@ impl CashuWallet {
                 // Use the read-only connector, not Wallet::check_proofs_spent
                 // (which deletes spent local inputs). Pending, missing, mixed
                 // or unavailable remote state must not reach CDK compensation.
-                let client = HttpClient::new(r.mint.clone(), None);
-                let states = client
-                    .post_check_state(cdk::nuts::CheckStateRequest {
-                        ys: original_proofs.ys()?,
-                    })
+                let states = self
+                    .check_mint_proof_states(&r.mint, &r.unit, original_proofs.ys()?)
                     .await?;
                 let mut returned: Vec<_> = states.states.iter().map(|s| s.y.to_string()).collect();
                 returned.sort();
@@ -948,11 +1005,21 @@ impl CashuWallet {
                 "multiple incomplete wallet operations require reconciliation"
             );
             let mut recovery_wallet = w.clone();
-            recovery_wallet.set_client(Arc::new(BaseHttpClient::with_transport(
-                r.mint.clone(),
-                recovery_transport::RecoveryTransport::default(),
-                None,
-            )));
+            let recovery_client: Arc<dyn MintConnector + Send + Sync> =
+                if let Some(transport) = self.batch_mint_transport(&r.mint, &r.unit) {
+                    Arc::new(BaseHttpClient::with_transport(
+                        r.mint.clone(),
+                        recovery_transport::RecoveryTransport::batch(transport.clone()),
+                        None,
+                    ))
+                } else {
+                    Arc::new(BaseHttpClient::with_transport(
+                        r.mint.clone(),
+                        recovery_transport::RecoveryTransport::<cdk_http_client::Async>::default(),
+                        None,
+                    ))
+                };
+            recovery_wallet.set_client(recovery_client);
             recovery_wallet.recover_incomplete_sagas().await?;
         }
         let related = self.related_transactions(&r).await?;
@@ -1017,6 +1084,9 @@ mod fault_db;
 
 #[path = "cashu_recovery_transport.rs"]
 mod recovery_transport;
+
+#[path = "cashu_batch_transport.rs"]
+mod batch_transport;
 
 #[path = "cashu_history.rs"]
 mod history;

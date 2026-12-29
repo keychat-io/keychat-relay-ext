@@ -71,8 +71,16 @@ impl TestMint {
         .to_string()
     }
 }
-async fn info() -> Json<Value> {
-    Json(serde_json::to_value(cdk::nuts::MintInfo::new()).unwrap())
+async fn info(State(m): State<Arc<TestMint>>) -> Json<Value> {
+    use cdk::nuts::nut19::{CachedEndpoint, Method, Path};
+    let mut info = cdk::nuts::MintInfo::new();
+    if m.mode.load(Ordering::SeqCst) == 12 {
+        info.nuts = info.nuts.nut19(
+            Some(300),
+            vec![CachedEndpoint::new(Method::Post, Path::Swap)],
+        );
+    }
+    Json(serde_json::to_value(info).unwrap())
 }
 async fn keys(State(m): State<Arc<TestMint>>) -> Json<Value> {
     Json(json!({"keysets":[m.keyset]}))
@@ -90,6 +98,18 @@ async fn swap(
     m.requests.fetch_add(1, Ordering::SeqCst);
     if mode == 8 {
         m.release_swap.notified().await;
+    }
+    let transient = match mode {
+        13 => Some(StatusCode::TOO_MANY_REQUESTS),
+        14 => Some(StatusCode::REQUEST_TIMEOUT),
+        15 => Some(StatusCode::SERVICE_UNAVAILABLE),
+        _ => None,
+    };
+    if let Some(status) = transient {
+        return (
+            status,
+            Json(json!({"code":11007,"detail":"duplicate inputs"})),
+        );
     }
     let mut spent = m.spent.lock().await;
     let ys = canonical_ys(req.inputs()).unwrap();
@@ -140,18 +160,29 @@ async fn swap(
     if mode == 5 {
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
+    if mode == 12 {
+        std::future::pending::<()>().await;
+    }
     (StatusCode::OK, Json(json!({"signatures":signatures})))
 }
 async fn restore(State(m): State<Arc<TestMint>>, Json(req): Json<Value>) -> Json<Value> {
-    if m.mode.load(Ordering::SeqCst) == 3 {
+    let mode = m.mode.load(Ordering::SeqCst);
+    if mode == 3 {
         return Json(json!({"outputs":[],"signatures":[]}));
+    }
+    if mode == 10 {
+        std::future::pending::<()>().await;
     }
     let outputs: Vec<BlindedMessage> = serde_json::from_value(req["outputs"].clone()).unwrap();
     let stored = m.outputs.lock().await;
-    let pairs: Vec<_> = outputs
+    let mut pairs: Vec<_> = outputs
         .iter()
         .filter_map(|o| stored.get(&o.blinded_secret.to_string()))
         .collect();
+    if mode == 11 {
+        assert!(pairs.len() > 1);
+        pairs.truncate(1);
+    }
     Json(
         json!({"outputs":pairs.iter().map(|(o,_)| o).collect::<Vec<_>>(),"signatures":pairs.iter().map(|(_,s)| s).collect::<Vec<_>>()}),
     )
@@ -162,6 +193,9 @@ async fn checkstate(
 ) -> (StatusCode, Json<Value>) {
     let mode = m.mode.load(Ordering::SeqCst);
     let call = m.checks.fetch_add(1, Ordering::SeqCst);
+    if mode == 9 {
+        std::future::pending::<()>().await;
+    }
     if mode == 6 {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -185,6 +219,10 @@ type WalletFixture = (
 );
 
 pub(crate) async fn fixture(unit: CurrencyUnit, fee: u64) -> WalletFixture {
+    mint_fixture(unit, fee, None, None).await
+}
+
+pub(super) async fn fixture_batch(unit: CurrencyUnit, fee: u64) -> WalletFixture {
     fixture_with_rate_limit(unit, fee, None).await
 }
 
@@ -192,6 +230,15 @@ pub(crate) async fn fixture_with_rate_limit(
     unit: CurrencyUnit,
     fee: u64,
     rate_limit: Option<cdk::wallet::RateLimitConfig>,
+) -> WalletFixture {
+    mint_fixture(unit, fee, rate_limit, Some(Duration::from_secs(10))).await
+}
+
+async fn mint_fixture(
+    unit: CurrencyUnit,
+    fee: u64,
+    rate_limit: Option<RateLimitConfig>,
+    timeout: Option<Duration>,
 ) -> WalletFixture {
     let mint = TestMint::new(unit.clone(), fee);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -218,22 +265,25 @@ pub(crate) async fn fixture_with_rate_limit(
             .unwrap(),
     );
     let seed = Zeroizing::new([42; 64]); // isolated, never provisioned to a live service
-    let builder = WalletBuilder::new()
-        .mint_url(url.clone())
-        .unit(unit.clone())
-        .seed(*seed)
-        .localstore(db.clone());
-    let builder = match rate_limit {
-        Some(rate_limit) => builder.with_rate_limiting_config(rate_limit),
-        None => builder.without_rate_limiting(),
-    };
-    let w = builder.build().unwrap();
-    let mut wallets = BTreeMap::new();
-    wallets.insert((url.to_string(), unit.to_string()), w);
+    let transport = timeout.map(|timeout| {
+        let transport = batch_transport::BatchMintTransport::new(timeout);
+        match rate_limit {
+            Some(rate_limit) => transport.with_budget(rate_limit, db.clone()),
+            None => transport,
+        }
+    });
+    let w = test_wallet(&db, &url, unit.clone(), *seed, transport.clone());
+    let key = (url.to_string(), unit.to_string());
+    let wallets = BTreeMap::from([(key.clone(), w)]);
+    let batch_mint_transports = transport
+        .map(|transport| (key, transport))
+        .into_iter()
+        .collect();
     let service = Arc::new(CashuWallet {
         db,
         history: Some(history::TransactionHistory::open(path).await.unwrap()),
         wallets,
+        batch_mint_transports,
         gate: Mutex::new(()),
         workers: Arc::new(Semaphore::new(MAX_PAYMENT_WORKERS)),
         scope: "test-relay".into(),
@@ -241,12 +291,165 @@ pub(crate) async fn fixture_with_rate_limit(
         _lock: File::create(dir.path().join("lock")).unwrap(),
         registration: Mutex::new(batch::Registration::default()),
         batch_wake: tokio::sync::Notify::new(),
+        batch_health: Arc::default(),
         input_limits: InputLimits::default(),
     });
     (service, mint, url, dir, server)
 }
+pub(super) fn test_wallet(
+    db: &Database,
+    url: &MintUrl,
+    unit: CurrencyUnit,
+    seed: [u8; 64],
+    transport: Option<batch_transport::BatchMintTransport>,
+) -> Wallet {
+    let builder = WalletBuilder::new()
+        .mint_url(url.clone())
+        .unit(unit)
+        .seed(seed)
+        .localstore(db.clone())
+        .without_rate_limiting();
+    let builder = match transport {
+        Some(transport) => {
+            builder.client(BaseHttpClient::with_transport(url.clone(), transport, None))
+        }
+        None => builder,
+    };
+    builder.build().unwrap()
+}
+
 fn parse(s: &str) -> ParsedToken {
     parse_token(s, &InputLimits::default()).unwrap()
+}
+
+#[tokio::test]
+async fn hung_recovery_replay_leaves_unspent_original_saga_pending() {
+    let (w, m, url, _dir, server) =
+        mint_fixture(CurrencyUnit::Sat, 0, None, Some(Duration::from_millis(200))).await;
+    let original = m.token(&url, 1);
+    m.mode.store(8, Ordering::SeqCst);
+    let error = w
+        .pay("hung".into(), parse(&original), 1, 3000)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("mint HTTP request timed out"));
+    let [saga] =
+        w.db.get_incomplete_sagas()
+            .await
+            .unwrap()
+            .try_into()
+            .unwrap();
+    assert_eq!(m.requests.load(Ordering::SeqCst), 1);
+
+    assert!(!w.reconcile("hung").await.unwrap());
+    let sagas = w.db.get_incomplete_sagas().await.unwrap();
+    assert_eq!(sagas.len(), 1);
+    assert_eq!(sagas[0].id, saga.id);
+    assert_eq!(m.requests.load(Ordering::SeqCst), 2);
+    assert_eq!(m.swaps.load(Ordering::SeqCst), 0);
+    assert!(!w.load("hung").await.unwrap().unwrap().paid);
+
+    m.mode.store(0, Ordering::SeqCst);
+    assert!(w.reconcile("hung").await.unwrap());
+    assert!(w.db.get_incomplete_sagas().await.unwrap().is_empty());
+    assert!(w.confirmed("hung").await.unwrap());
+    assert_eq!(m.requests.load(Ordering::SeqCst), 3);
+    assert_eq!(m.swaps.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn hung_swap_checkstate_and_restore_recover_on_same_wallet() {
+    let unit = CurrencyUnit::Sat;
+    let (w, m, url, _dir, server) =
+        mint_fixture(unit.clone(), 0, None, Some(Duration::from_millis(200))).await;
+    let original = Token::new(
+        url.clone(),
+        vec![m.proof(1), m.proof(2)],
+        None,
+        unit.clone(),
+    );
+    m.mode.store(12, Ordering::SeqCst);
+    assert!(w
+        .pay("committed".into(), parse(&original.to_string()), 1, 3000)
+        .await
+        .is_err());
+    let sagas = w.db.get_incomplete_sagas().await.unwrap();
+    assert_eq!(sagas.len(), 1);
+    assert_eq!(m.requests.load(Ordering::SeqCst), 1);
+    assert_eq!(m.swaps.load(Ordering::SeqCst), 1);
+
+    for (mode, requests) in [(9, 1), (10, 2), (11, 3)] {
+        m.mode.store(mode, Ordering::SeqCst);
+        let result = tokio::time::timeout(Duration::from_secs(3), w.reconcile("committed"))
+            .await
+            .expect("recovery stalled");
+        assert!(!matches!(result, Ok(true)));
+        let pending = w.db.get_incomplete_sagas().await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, sagas[0].id);
+        assert!(!w.load("committed").await.unwrap().unwrap().paid);
+        assert_eq!(m.requests.load(Ordering::SeqCst), requests);
+        assert_eq!(m.swaps.load(Ordering::SeqCst), 1);
+    }
+
+    m.mode.store(0, Ordering::SeqCst);
+    w.wallet(&url, &unit)
+        .unwrap()
+        .keysets(KeysetLoadPolicy::Refresh)
+        .await
+        .unwrap();
+    assert!(w.reconcile("committed").await.unwrap());
+    assert_eq!(m.requests.load(Ordering::SeqCst), 4);
+    assert_eq!(m.swaps.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        w.pay("healthy".into(), parse(&m.token(&url, 1)), 1, 3000)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(m.requests.load(Ordering::SeqCst), 5);
+    assert_eq!(m.swaps.load(Ordering::SeqCst), 2);
+    assert!(w.db.get_incomplete_sagas().await.unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn transient_swap_status_keeps_original_pending_until_mint_is_ready() {
+    let (w, m, url, _dir, server) = fixture_batch(CurrencyUnit::Sat, 0).await;
+    m.mode.store(13, Ordering::SeqCst);
+    let error = w
+        .pay("busy".into(), parse(&m.token(&url, 1)), 1, 3000)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("mint swap returned HTTP 429"));
+    let [original] =
+        w.db.get_incomplete_sagas()
+            .await
+            .unwrap()
+            .try_into()
+            .unwrap();
+    for (mode, attempts) in [(13, 2), (14, 3), (15, 4)] {
+        m.mode.store(mode, Ordering::SeqCst);
+        assert!(!w.reconcile("busy").await.unwrap());
+        let [saga] =
+            w.db.get_incomplete_sagas()
+                .await
+                .unwrap()
+                .try_into()
+                .unwrap();
+        assert_eq!(saga.id, original.id);
+        assert_eq!(m.requests.load(Ordering::SeqCst), attempts);
+        assert_eq!(m.swaps.load(Ordering::SeqCst), 0);
+    }
+
+    m.mode.store(0, Ordering::SeqCst);
+    assert!(w.reconcile("busy").await.unwrap());
+    assert!(w.confirmed("busy").await.unwrap());
+    assert!(w.db.get_incomplete_sagas().await.unwrap().is_empty());
+    assert_eq!(m.requests.load(Ordering::SeqCst), 5);
+    assert_eq!(m.swaps.load(Ordering::SeqCst), 1);
+    server.abort();
 }
 
 fn history_transaction(
@@ -623,22 +826,37 @@ pub(super) async fn reopen(
     url: &MintUrl,
     unit: CurrencyUnit,
 ) -> Arc<CashuWallet> {
+    reopen_wallet(dir, url, unit, None).await
+}
+
+pub(super) async fn reopen_batch(
+    dir: &tempfile::TempDir,
+    url: &MintUrl,
+    unit: CurrencyUnit,
+) -> Arc<CashuWallet> {
+    let transport = batch_transport::BatchMintTransport::new(Duration::from_secs(10));
+    reopen_wallet(dir, url, unit, Some(transport)).await
+}
+
+async fn reopen_wallet(
+    dir: &tempfile::TempDir,
+    url: &MintUrl,
+    unit: CurrencyUnit,
+    transport: Option<batch_transport::BatchMintTransport>,
+) -> Arc<CashuWallet> {
     let db: Database = Arc::new(
         cdk_sqlite::WalletSqliteDatabase::new(dir.path().join("test.cdk018.sqlite"))
             .await
             .unwrap(),
     );
     let seed = Zeroizing::new([42; 64]);
-    let wallet = WalletBuilder::new()
-        .mint_url(url.clone())
-        .unit(unit.clone())
-        .seed(*seed)
-        .localstore(db.clone())
-        .without_rate_limiting()
-        .build()
-        .unwrap();
-    let mut wallets = BTreeMap::new();
-    wallets.insert((url.to_string(), unit.to_string()), wallet);
+    let wallet = test_wallet(&db, url, unit.clone(), *seed, transport.clone());
+    let key = (url.to_string(), unit.to_string());
+    let wallets = BTreeMap::from([(key.clone(), wallet)]);
+    let batch_mint_transports = transport
+        .map(|transport| (key, transport))
+        .into_iter()
+        .collect();
     Arc::new(CashuWallet {
         db,
         history: Some(
@@ -647,6 +865,7 @@ pub(super) async fn reopen(
                 .unwrap(),
         ),
         wallets,
+        batch_mint_transports,
         gate: Mutex::new(()),
         workers: Arc::new(Semaphore::new(MAX_PAYMENT_WORKERS)),
         scope: "test-relay".into(),
@@ -654,6 +873,7 @@ pub(super) async fn reopen(
         _lock: File::create(dir.path().join("lock")).unwrap(),
         registration: Mutex::new(batch::Registration::default()),
         batch_wake: tokio::sync::Notify::new(),
+        batch_health: Arc::default(),
         input_limits: InputLimits::default(),
     })
 }
@@ -772,14 +992,8 @@ pub(super) fn inject_database(
     let fault = super::fault_db::FaultDatabase::new(w.db.clone(), point);
     let service = Arc::get_mut(w).unwrap();
     service.db = fault.clone();
-    let wallet = WalletBuilder::new()
-        .mint_url(url.clone())
-        .unit(unit.clone())
-        .seed(*service.seed)
-        .localstore(fault.clone())
-        .without_rate_limiting()
-        .build()
-        .unwrap();
+    let transport = service.batch_mint_transport(url, &unit).cloned();
+    let wallet = test_wallet(&service.db, url, unit.clone(), *service.seed, transport);
     service
         .wallets
         .insert((url.to_string(), unit.to_string()), wallet);
@@ -1186,6 +1400,91 @@ async fn pending_after_preflight_or_unreachable_mint_preserves_the_saga() {
         }
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn production_batch_worker_survives_silent_metadata_and_swap_endpoints() {
+    // Use the production wallet builder and automatic worker. The sat listener
+    // accepts TCP connections at the OS level but never answers /v1/info.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unit = CurrencyUnit::custom("stamp");
+    let (_fixture, mint, url, dir, server) = fixture(unit.clone(), 0).await;
+    let mut config: Config = toml::from_str(include_str!("../gas.toml")).unwrap();
+    config.fee.mints = vec![format!("http://{}", silent.local_addr().unwrap())
+        .parse()
+        .unwrap()];
+    config.stamp.as_mut().unwrap().mint = url.clone();
+    config.database = dir
+        .path()
+        .join("worker.cdk018.sqlite")
+        .to_str()
+        .unwrap()
+        .into();
+    config.batch.size = 1;
+    config.timeout_ms = 350;
+    let w = CashuWallet::new_with_seed(&config, true, Zeroizing::new([7; 64]))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(12), async {
+        // Wait for prewarm to finish, regardless of the order of the two mints.
+        let (_silent_connection, _) = silent.accept().await.unwrap();
+        while w
+            .db
+            .get_mint_keysets(url.clone())
+            .await
+            .unwrap()
+            .unwrap_or_default()
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        mint.mode.store(8, Ordering::SeqCst);
+        let first = "01".repeat(32);
+        let second = "02".repeat(32);
+        w.enqueue_with_admission(
+            first.clone(),
+            parse(&mint.token(&url, 1)),
+            1,
+            &config.batch,
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap();
+        while mint.requests.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Hold the original HTTP request open. Only a fresh request can finish.
+        mint.mode.store(0, Ordering::SeqCst);
+        w.enqueue_with_admission(
+            second.clone(),
+            parse(&mint.token(&url, 1)),
+            1,
+            &config.batch,
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap();
+        while !w.confirmed(&first).await.unwrap() || !w.confirmed(&second).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        mint.release_swap.notify_one();
+        assert_eq!(mint.requests.load(Ordering::SeqCst), 3);
+        assert_eq!(mint.swaps.load(Ordering::SeqCst), 2);
+        assert!(w.db.get_incomplete_sagas().await.unwrap().is_empty());
+        assert_eq!(
+            u64::from(
+                w.wallet(&url, &unit)
+                    .unwrap()
+                    .total_balance()
+                    .await
+                    .unwrap()
+            ),
+            2
+        );
+    })
+    .await
+    .expect("a silent endpoint blocked the only batch worker");
+    server.abort();
 }
 
 #[tokio::test]

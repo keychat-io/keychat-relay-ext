@@ -1,5 +1,7 @@
 use super::*;
-use crate::cashu::tests::{fixture, inject_database, reopen};
+use crate::cashu::tests::{
+    fixture_batch as fixture, inject_database, reopen_batch as reopen, test_wallet,
+};
 use std::sync::atomic::Ordering;
 
 fn config(size: usize) -> BatchConfig {
@@ -26,18 +28,12 @@ async fn warm(w: &CashuWallet, url: &MintUrl, unit: &CurrencyUnit) {
 }
 
 async fn add_wallet(w: &mut Arc<CashuWallet>, url: &MintUrl, unit: CurrencyUnit) {
-    let wallet = WalletBuilder::new()
-        .mint_url(url.clone())
-        .unit(unit.clone())
-        .seed([42; 64])
-        .localstore(w.db.clone())
-        .without_rate_limiting()
-        .build()
-        .unwrap();
-    Arc::get_mut(w)
-        .unwrap()
-        .wallets
-        .insert(bucket_key(url, &unit), wallet);
+    let transport = batch_transport::BatchMintTransport::new(Duration::from_secs(10));
+    let wallet = test_wallet(&w.db, url, unit.clone(), [42; 64], Some(transport.clone()));
+    let key = bucket_key(url, &unit);
+    let service = Arc::get_mut(w).unwrap();
+    service.wallets.insert(key.clone(), wallet);
+    service.batch_mint_transports.insert(key, transport);
     w.wallet(url, &unit)
         .unwrap()
         .keysets(KeysetLoadPolicy::Refresh)
@@ -85,6 +81,33 @@ async fn scheduler_wakes_on_tenth_unique_event_one_real_merged_swap() {
 }
 
 #[tokio::test]
+async fn worker_rebuilds_registration_after_a_scheduler_panic() {
+    let (w, m, url, _dir, server) = fixture(CurrencyUnit::Sat, 0).await;
+    warm(&w, &url, &CurrencyUnit::Sat).await;
+    let cfg = config(1);
+    w.enqueue(event(1), parsed(&m.token(&url, 1)), 1, &cfg)
+        .await
+        .unwrap();
+    {
+        // The invalid bucket panics before a swap. Only a rebuild restores the
+        // real admission to the runnable index.
+        let mut state = w.registration.lock().await;
+        state.pending.runnable.clear();
+        state
+            .pending
+            .waiting
+            .insert((0, ("missing bucket".into(), "sat".into())));
+    }
+    let worker = w.start_batch_worker(cfg);
+    wait_for(async || w.load(&event(1)).await.unwrap().unwrap().paid).await;
+    assert_eq!(m.swaps.load(Ordering::SeqCst), 1);
+    assert!(w.registration.lock().await.pending.is_empty());
+    assert!(!worker.is_finished());
+    worker.abort();
+    server.abort();
+}
+
+#[tokio::test]
 async fn tail_flush_29_not_30_yes_replay_keeps_age_across_restart() {
     let (w, m, url, dir, server) = fixture(CurrencyUnit::Sat, 0).await;
     warm(&w, &url, &CurrencyUnit::Sat).await;
@@ -126,6 +149,13 @@ async fn stalled_swap_does_not_delay_new_or_replayed_local_admissions_and_bounds
         .unwrap();
     let worker = w.start_batch_worker(cfg.clone());
     wait_for(async || m.requests.load(Ordering::SeqCst) == 1).await;
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        w.start_batch_worker(cfg.clone()),
+    )
+    .await
+    .expect("duplicate worker failed to exit promptly")
+    .unwrap();
     tokio::time::timeout(Duration::from_millis(500), async {
         assert_eq!(w.admission_status(&event(1)).await.unwrap(), Some(true));
         w.enqueue(event(1), parsed(&m.token(&url, 1)), 1, &cfg)

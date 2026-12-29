@@ -158,6 +158,58 @@ plans and unreachable mints remain unresolved. One uncertain wallet operation
 can delay further collection, while local admission remains available up to the
 queue bound.
 
+### Missing wallet outputs
+
+An incoming CDK transaction can be marked Completed after a recovery that
+found spent inputs and restored no outputs. GAS still requires the expected
+proofs in its wallet to mark the batch paid. A sender or another holder of
+the original tickets can spend them between admission and collection. A
+Mint's SPENT response alone cannot identify the recipient. Clients should
+keep status checks separate from reclaim and avoid reclaiming an admitted
+ticket while collection can still be in progress.
+
+For an unresolved batch, GAS checks for one matching completed receive,
+the original members and recovery plan, no outstanding wallet operation or
+reservations, no local inputs or expected outputs, and a fresh Mint response
+confirming every exact input spent. If all checks pass, GAS records the batch
+for manual review in the same wallet's `keychat-gas-quarantine-v1` KV namespace
+before removing it from scheduling and pending capacity. This also applies to
+eligible batches reconstructed from older receipts. Reopening the database
+honors durable review records without another swap. Original receipts, proof
+claims and event replay permissions survive. The record grants no paid
+status, refund, replacement charge or separate collection of members.
+
+Investigate `gas batch quarantined for manual review` against the protected
+wallet records. The logged `batch_ref` is the first 12 hex characters after
+`gas_batch_`. Use the full manifest and transaction binding for verification.
+On restart, `gas batches require manual collection review` gives the count.
+Keep the original database, its owner marker and seed together.
+Compare the batch, transaction and expected outputs before deciding how to
+account for the discrepancy. Do not clear claims or edit the paid flags.
+Partial custody, an unavailable Mint or uncertain proof states require
+further reconciliation and cannot release a slot through this path.
+
+### Worker health
+
+Only one settlement worker may own a wallet. A monitor reads in-memory
+progress independently of the wallet and registration locks. A worker panic
+that unwinds triggers reconstruction from durable state before the next
+attempt. An alert never starts a second worker or cancels an in-flight
+database write.
+
+| Log message | Trigger | What to check |
+| --- | --- | --- |
+| `gas batch worker attempt stalled` | One turn without progress for 60 seconds | Mint reachability, rate budget and SQLite latency |
+| `gas collection stalled with payments pending` | Pending work with no successful collection for `max_wait_seconds + 60` seconds | Recovery warnings, Mint availability and pending counts |
+
+Each alert repeats at most once every five minutes during a continuous
+stall. New arrivals cannot reset the collection timer. The timer covers
+the whole wallet, so one busy Mint can mask a delay at another. Use the
+per-Mint queue pressure logs alongside these alerts. Route the log messages
+through the deployment's alerting system.
+
+### Definitive failures
+
 A failed batch may collect each original member separately only after the batch
 is definitively resolved. The evidence is either an exact scoped CDK Failed
 transaction with compensated saga/reservations/inputs, or a typed definitive CDK
@@ -179,6 +231,19 @@ metadata is unsupported; it could collect member originals a second time.
 
 ## Mint request budget
 
+In batch mode each Mint HTTP attempt uses an independent client. A cancelled
+request cannot leave a pooled connection blocking the next swap or metadata
+refresh. The HTTP deadline is `timeout_ms` (10 seconds in the template),
+capped at 30 seconds. Rate-limit waiting is bounded separately by one
+refill interval plus one second. Metadata, swaps, state checks and recovery
+share the wallet's rate budget. A full recovery can involve several requests.
+Timeouts and HTTP 408, 429 or 5xx responses to a swap leave its outcome
+uncertain, even when the response body describes a definitive rejection.
+The worker reconciles the original operation on a subsequent turn.
+An ambiguous replay followed by UNSPENT
+cannot cancel the operation. A partial or malformed restore keeps recovery
+pending.
+
 The template configures the Stamp wallet's CDK HTTP limiter with a refill of
 600 requests per minute and a burst of 30. A full bucket can permit up to 630
 requests over a minute. Check the mint's budget before applying these values.
@@ -194,6 +259,9 @@ their existing meaning.
 Local tests use generated proofs, a loopback mint, CDK receive and recovery,
 and temporary SQLite files. The regular suite covers deadline and capacity
 boundaries, key rotation, congestion and recovery after interrupted writes.
+It also exercises silent metadata and swap endpoints on the production
+worker, delayed settlement, incomplete recovery, lost quarantine write
+acknowledgements, offline reconstruction and worker panic recovery.
 The concurrent GAS handler test enables the template's Stamp HTTP budget.
 
 Run the separate capacity test from the repository root with:

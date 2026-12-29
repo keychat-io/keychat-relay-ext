@@ -1,11 +1,21 @@
 //! Gas-only durable admission and one bounded settlement scheduler.
 use super::*;
 use crate::config::BatchConfig;
+use futures::FutureExt;
 use std::{
     collections::{BTreeSet, HashMap},
     fmt,
     ops::Bound::{Excluded, Unbounded},
+    panic::AssertUnwindSafe,
 };
+
+#[path = "gas_batch_health.rs"]
+mod health;
+pub(super) use health::BatchHealth;
+
+#[path = "gas_quarantine.rs"]
+mod quarantine;
+pub(super) const QUARANTINE_NS: &str = "keychat-gas-quarantine-v1";
 
 type BucketKey = (String, String);
 
@@ -298,6 +308,7 @@ pub(super) struct Registration {
     // Only unfinished admissions/manifests are indexed. History stays on disk.
     pending: PendingQueue,
     batches: BTreeSet<String>,
+    quarantined: usize,
     last_batch: Option<String>,
     last_legacy: Option<String>,
     prefer_existing: bool,
@@ -363,12 +374,26 @@ impl CashuWallet {
         let mut ownership = BTreeSet::new();
         let mut repairs = Vec::new();
         let mut batches = BTreeSet::new();
+        let mut quarantine_ids: HashSet<_> = self
+            .db
+            .kv_list(QUARANTINE_NS, &self.scope)
+            .await?
+            .into_iter()
+            .collect();
+        let quarantined = quarantine_ids.len();
         for id in manifests {
             let r = self
                 .load(&id)
                 .await?
                 .ok_or_else(|| anyhow!("missing batch"))?;
             self.validate_batch(&r).await?;
+            let is_quarantined = quarantine_ids.remove(&id);
+            if is_quarantined {
+                ensure!(
+                    self.batch_is_quarantined(&r).await?,
+                    "missing batch quarantine record"
+                );
+            }
             let members = r.members.as_ref().unwrap();
             for member in members {
                 ensure!(
@@ -378,12 +403,19 @@ impl CashuWallet {
                 if !assignments.remove(member) {
                     repairs.push((member.clone(), id.clone()));
                 }
+                if is_quarantined {
+                    pending.remove(member);
+                }
             }
             if members.iter().any(|id| pending.receipts.contains_key(id)) {
                 batches.insert(id);
             }
         }
         ensure!(assignments.is_empty(), "missing batch manifest");
+        ensure!(
+            quarantine_ids.is_empty(),
+            "missing quarantined batch manifest"
+        );
         drop(ownership);
         for (member, batch) in repairs {
             let mut r = self
@@ -412,7 +444,12 @@ impl CashuWallet {
         state.pending = pending;
         state.batches = batches;
         state.legacy = legacy;
+        if quarantined > state.quarantined {
+            error!(quarantined, "gas batches require manual collection review");
+        }
+        state.quarantined = quarantined;
         state.ready = true;
+        self.batch_health.set_pending(state.pending.len());
         Ok(())
     }
 
@@ -633,6 +670,7 @@ impl CashuWallet {
         let was_runnable = state.pending.bucket_runnable(&bucket);
         state.pending.insert(&r);
         state.ready = true;
+        self.batch_health.set_pending(state.pending.len());
         state
             .pending
             .report_pressure(&bucket, pressure, accepted_at);
@@ -878,6 +916,9 @@ impl CashuWallet {
         batch: &Receipt,
     ) -> anyhow::Result<usize> {
         ensure!(batch.paid, "batch not collected");
+        if !state.ready {
+            self.rebuild_registration(state).await?;
+        }
         state.ready = false;
         // Batch.paid is durable BEFORE members. Partial finalization is resumed.
         for id in batch.members.as_ref().unwrap() {
@@ -885,10 +926,15 @@ impl CashuWallet {
                 .load(id)
                 .await?
                 .ok_or_else(|| anyhow!("missing member"))?;
+            let newly_paid = !r.paid;
             r.paid = true;
             r.transaction_id = batch.transaction_id.clone();
             self.save(&r).await?;
+            if newly_paid {
+                self.batch_health.collected();
+            }
             state.pending.remove(id);
+            self.batch_health.set_pending(state.pending.len());
         }
         state.batches.remove(&batch.event);
         state.ready = true;
@@ -901,6 +947,9 @@ impl CashuWallet {
             .await?
             .ok_or_else(|| anyhow!("missing batch"))?;
         self.validate_batch(&batch).await?;
+        if self.batch_is_quarantined(&batch).await? {
+            return Ok(());
+        }
         if batch.failure.is_none() && !batch.paid {
             // Reconcile also starts a truly unstarted fixed original operation.
             let result = self.reconcile(id).await;
@@ -916,7 +965,24 @@ impl CashuWallet {
                     Some("definitively rejected; collecting original members separately".into());
                 self.save(&batch).await?;
             } else if !batch.paid {
-                result?;
+                ensure!(!result?, "reconciled batch receipt is still unpaid");
+                if let Some(record) = self.batch_quarantine_evidence(&batch).await? {
+                    let mut state = self.registration.lock().await;
+                    if !state.ready {
+                        self.rebuild_registration(&mut state).await?;
+                    }
+                    // Rebuild first if the write is interrupted or may have committed.
+                    state.ready = false;
+                    self.save_batch_quarantine(&record).await?;
+                    for member in batch.members.as_ref().unwrap() {
+                        state.pending.remove(member);
+                    }
+                    state.batches.remove(id);
+                    state.quarantined += 1;
+                    state.ready = true;
+                    self.batch_health.set_pending(state.pending.len());
+                    record.alert(&batch, state.pending.len());
+                }
                 return Ok(());
             }
         }
@@ -949,7 +1015,9 @@ impl CashuWallet {
                 .await?
                 .ok_or_else(|| anyhow!("missing member"))?;
             if r.paid || r.failure.is_some() {
-                self.registration.lock().await.pending.remove(id);
+                let mut state = self.registration.lock().await;
+                state.pending.remove(id);
+                self.batch_health.set_pending(state.pending.len());
                 continue;
             }
             let result = self.reconcile(id).await;
@@ -957,6 +1025,9 @@ impl CashuWallet {
                 .load(id)
                 .await?
                 .ok_or_else(|| anyhow!("missing member"))?;
+            if r.paid {
+                self.batch_health.collected();
+            }
             if !r.paid
                 && (self.definitively_failed(&r).await?
                     || self.locally_rejected(&r, result.as_ref().err()).await?)
@@ -975,6 +1046,7 @@ impl CashuWallet {
                 let pending = {
                     let mut state = self.registration.lock().await;
                     state.pending.remove(id);
+                    self.batch_health.set_pending(state.pending.len());
                     state.pending.len()
                 };
                 if r.paid {
@@ -1108,11 +1180,13 @@ impl CashuWallet {
                 (std::mem::take(&mut state.refresh), legacy)
             }
         };
+        self.batch_health.progressed();
         for bucket in refresh {
             if let Some(wallet) = self.wallets.get(&bucket) {
                 if wallet.keysets(KeysetLoadPolicy::Refresh).await.is_err() {
                     self.registration.lock().await.refresh.insert(bucket);
                 }
+                self.batch_health.progressed();
             }
         }
 
@@ -1183,7 +1257,8 @@ impl CashuWallet {
             (id, false)
         };
 
-        if self.settle_batch(&id).await.is_err() {
+        self.batch_health.progressed();
+        if self.settle_batch(&id).await.is_err() && self.batch_health.warn_retry() {
             warn!("gas batch collection unresolved");
         }
         if !self.db.get_incomplete_sagas().await?.is_empty() {
@@ -1208,27 +1283,52 @@ impl CashuWallet {
         config: BatchConfig,
     ) -> tokio::task::JoinHandle<()> {
         let weak = Arc::downgrade(self);
+        let health = self.batch_health.clone();
         tokio::spawn(async move {
-            // Request prewarm outside admission. Unknown keysets are retryable.
-            if let Some(this) = weak.upgrade() {
-                this.registration
-                    .lock()
-                    .await
-                    .refresh
-                    .extend(this.wallets.keys().cloned());
-            }
+            let Some(_worker) = health.start(Duration::from_secs(config.max_wait_seconds)) else {
+                return;
+            };
+            let mut prewarm = true;
             loop {
                 let Some(this) = weak.upgrade() else {
                     break;
                 };
-                let tick = match this.batch_tick(&config, now()).await {
-                    Ok(tick) => tick,
+                health.begin_attempt();
+                let run = async {
+                    // Request prewarm outside admission. Unknown keysets are retryable.
+                    if prewarm {
+                        this.registration
+                            .lock()
+                            .await
+                            .refresh
+                            .extend(this.wallets.keys().cloned());
+                        prewarm = false;
+                    }
+                    this.batch_tick(&config, now()).await
+                };
+                let result = AssertUnwindSafe(run).catch_unwind().await;
+                let tick = match result {
+                    Ok(Ok(tick)) => tick,
+                    Ok(Err(_)) => {
+                        if health.warn_retry() {
+                            warn!("gas batch scheduler requires retry");
+                        }
+                        BatchTick::Retry
+                    }
                     Err(_) => {
-                        warn!("gas batch scheduler requires retry");
+                        if health.warn_panic() {
+                            tracing::error!(
+                                "gas batch worker panicked and will rebuild registration"
+                            );
+                        }
+                        // The failed attempt has released the gate and registration lock.
+                        // Durable receipts and sagas must drive the next attempt.
+                        this.registration.lock().await.ready = false;
+                        prewarm = true;
                         BatchTick::Retry
                     }
                 };
-                // Only one worker; no detached RPC retry tasks.
+                health.finish_attempt();
                 if Arc::strong_count(&this) == 1 {
                     break;
                 }
@@ -1250,3 +1350,7 @@ impl CashuWallet {
 #[cfg(test)]
 #[path = "gas_batch_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "gas_quarantine_tests.rs"]
+mod quarantine_tests;
