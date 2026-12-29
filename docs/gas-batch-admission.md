@@ -44,6 +44,32 @@ outage. Sustainable throughput still depends on SQLite, wallet and mint
 latency. The cap bounds outstanding events only. Definitively failed receipts
 free slots, so cumulative losses can exceed the value of one full queue.
 
+## Admission diagnostics
+
+At INFO level every denied EventAdmit emits `gas admission rejected` with
+`kind` when available, `event_ref` (the Relay's eight hex digits, or
+`unknown`), and a fixed `reason`. Match time, kind and prefix against
+`GRPC rejected event`. Prefixes can collide. These records count attempts,
+including retries. They do not establish who sent the event or whether a
+wallet deducted funds. A transport failure can precede any GAS decision.
+
+| Reason | Meaning |
+| --- | --- |
+| `missing_ticket` | The Cashu field was absent or empty |
+| `malformed_ticket`, `invalid_ticket` | Token parsing or input bounds failed, or proof validation failed |
+| `unsupported_payment` | No configured price for the mint, unit and kind |
+| `ticket_reused` | A proof is already claimed for another event. Replaying an admitted event remains permitted |
+| `insufficient_amount` | Submitted value after fees is below the price. GAS cannot inspect the sender's balance |
+| `rate_limited` | The source reached the failed-payment limit |
+| `queue_full`, `queue_overloaded` | Queue capacity or per-source congestion control |
+| `keyset_unavailable` | Mint keyset metadata is missing or a proof keyset cannot be resolved |
+| `backend_unavailable`, `status_unavailable` | Admission or status lookup could not complete |
+| `admission_disabled`, `payment_unresolved` | Paid admission disabled or a previous payment remains unresolved |
+| `missing_event`, `invalid_event_id` | Malformed RPC request |
+
+The diagnostic excludes ticket material, message contents, full IDs, IPs,
+public keys and raw errors. Client replies retain the existing wording.
+
 ## Congestion and retries
 
 Pressure is measured independently for each mint and unit. Thresholds are

@@ -82,7 +82,20 @@ impl State {
 pub struct Handler {
     state: Arc<State>,
 }
-fn deny(message: &str) -> EventReply {
+// Log only a fixed reason and the same eight hex characters as the Relay.
+// Ticket contents, user identifiers, IPs and wallet errors must stay out of this log.
+fn deny(request: &EventRequest, reason: &'static str, message: &str) -> EventReply {
+    let event = request.event.as_ref();
+    let event_ref = event
+        .filter(|e| e.id.len() == 32)
+        .map(|e| faster_hex::hex_string(&e.id[..4]));
+    info!(
+        kind = event.map(|e| e.kind),
+        event_ref = %event_ref.as_deref().unwrap_or("unknown"),
+        reason = %reason,
+        "gas admission rejected"
+    );
+
     EventReply {
         decision: 2,
         message: Some(message.into()),
@@ -107,35 +120,62 @@ impl std::error::Error for QueueOverloaded {}
 impl Handler {
     fn wallet_rejection(
         &self,
+        request: &EventRequest,
         ip: Option<&str>,
         error: anyhow::Error,
         retry_message: &str,
     ) -> EventReply {
-        if error.is::<InvalidTicket>() {
+        if let Some(ticket) = error.downcast_ref::<InvalidTicket>() {
             if let Some(ip) = ip {
                 self.state
                     .limiter
                     .cashu_failed_count(ip, &self.state.config.limits);
             }
-            return deny("invalid cashu token");
+            let reason = match ticket {
+                InvalidTicket::AlreadyClaimed => "ticket_reused",
+                InvalidTicket::InsufficientAmount => "insufficient_amount",
+                InvalidTicket::Invalid(_) => "invalid_ticket",
+            };
+            return deny(request, reason, "invalid cashu token");
         }
-        let (cause, message) = if error.is::<QueueFull>() {
-            (AdmissionRejection::QueueFull, QUEUE_FULL_RETRY)
+        let (cause, reason, message) = if error.is::<QueueFull>() {
+            (
+                AdmissionRejection::QueueFull,
+                "queue_full",
+                QUEUE_FULL_RETRY,
+            )
         } else if error.is::<QueueOverloaded>() {
-            (AdmissionRejection::Overloaded, QUEUE_OVERLOADED_RETRY)
+            (
+                AdmissionRejection::Overloaded,
+                "queue_overloaded",
+                QUEUE_OVERLOADED_RETRY,
+            )
         } else {
-            (AdmissionRejection::BackendUnavailable, retry_message)
+            let reason = if error.is::<cashu::KeysetUnavailable>() {
+                "keyset_unavailable"
+            } else {
+                "backend_unavailable"
+            };
+            (
+                AdmissionRejection::BackendUnavailable,
+                reason,
+                retry_message,
+            )
         };
         self.state.limiter.record_admission_rejection(cause);
-        deny(message)
+        deny(request, reason, message)
     }
 
     async fn admit(&self, request: &EventRequest) -> EventReply {
         let Some(event) = request.event.as_ref() else {
-            return deny("empty event");
+            return deny(request, "missing_event", "empty event");
         };
         if event.id.len() != 32 {
-            return deny("event ID must contain 32 bytes");
+            return deny(
+                request,
+                "invalid_event_id",
+                "event ID must contain 32 bytes",
+            );
         }
         let conf = &self.state.config;
         let id = faster_hex::hex_string(&event.id);
@@ -143,7 +183,11 @@ impl Handler {
         // for configured paid kinds; it is not a free-publication switch.
         if conf.charged(event.kind) {
             if !conf.enabled {
-                return deny("payment admission unavailable");
+                return deny(
+                    request,
+                    "admission_disabled",
+                    "payment admission unavailable",
+                );
             }
             let status = match self.state.wallet.admission_status(&id).await {
                 Ok(Some(false)) if !conf.batch.enabled => {
@@ -159,26 +203,40 @@ impl Handler {
                     }
                 }
                 Ok(Some(false)) => {
-                    return deny("original payment unresolved; retry the same event")
+                    return deny(
+                        request,
+                        "payment_unresolved",
+                        "original payment unresolved; retry the same event",
+                    )
                 }
                 Ok(None) => {}
                 Err(_) => {
                     self.state
                         .limiter
                         .record_admission_rejection(AdmissionRejection::BackendUnavailable);
-                    return deny("payment status unavailable; retry the same event");
+                    return deny(
+                        request,
+                        "status_unavailable",
+                        "payment status unavailable; retry the same event",
+                    );
                 }
             }
             let Some(token) = event.cashu.as_ref().filter(|t| !t.is_empty()) else {
-                return deny("please pay by cashu");
+                return deny(request, "missing_ticket", "please pay by cashu");
             };
             let parsed = match cashu::parse_token(token, &conf.input) {
                 Ok(p) => p,
-                Err(_) => return deny("invalid cashu token"),
+                Err(_) => return deny(request, "malformed_ticket", "invalid cashu token"),
             };
             let price = match conf.price_for(event.kind, &parsed.mint, &parsed.unit.to_string()) {
                 Ok(p) => p,
-                Err(_) => return deny("payment mint, unit or kind is not accepted"),
+                Err(_) => {
+                    return deny(
+                        request,
+                        "unsupported_payment",
+                        "payment mint, unit or kind is not accepted",
+                    )
+                }
             };
             let mint = parsed.mint.to_string();
             let unit = parsed.unit.to_string();
@@ -188,7 +246,7 @@ impl Handler {
                 .as_deref()
                 .is_some_and(|key| self.state.limiter.cashu_failed_check(key, &conf.limits))
             {
-                return deny("payment rate limit exceeded");
+                return deny(request, "rate_limited", "payment rate limit exceeded");
             }
             if conf.batch.enabled {
                 if let Err(error) = self
@@ -210,6 +268,7 @@ impl Handler {
                     .await
                 {
                     return self.wallet_rejection(
+                        request,
                         failure_key.as_deref(),
                         error,
                         ADMISSION_UNAVAILABLE_RETRY,
@@ -239,6 +298,7 @@ impl Handler {
                 }
                 Err(error) => {
                     return self.wallet_rejection(
+                        request,
                         failure_key.as_deref(),
                         error,
                         "payment unconfirmed; retry the same event",
@@ -385,6 +445,104 @@ mod tests {
             .pay(format!("{:064x}", u64::MAX), token, 1, 3_000)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn admission_logs_classify_rejections_without_leaking_payment_or_identity() {
+        let (wallet, mint, url, _dir, server) =
+            cashu::tests::fixture(CurrencyUnit::Sat, 1000).await;
+        let mut config: Config = toml::from_str(include_str!("../gas.toml")).unwrap();
+        config.fee.mints = vec![url.clone()];
+        config.limits.cashu_failed.allow = 1;
+        let h = Handler {
+            state: Arc::new(State {
+                config,
+                wallet,
+                limiter: LimiterState::with_capacity(10),
+                metrics: flume::unbounded(),
+                events: tokio::sync::broadcast::channel(10),
+            }),
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_target(false)
+            .with_writer(file.reopen().unwrap())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let mut missing = request(1059, None);
+        missing.ip_addr = Some("192.0.2.3".into());
+        missing.event.as_mut().unwrap().content = "private-content".into();
+        assert_eq!(
+            h.admit(&missing).await.message.as_deref(),
+            Some("please pay by cashu")
+        );
+        let malformed = request(1059, Some("cashuBsecret".into()));
+        assert_eq!(h.admit(&malformed).await.decision, 2);
+        let token = mint.token(&url, 2);
+        let good = paid_request(1, token.clone(), "192.0.2.2");
+        assert_eq!(h.admit(&good).await.decision, 2);
+        warm_admission(&h.state.wallet, mint.token(&url, 2)).await;
+        assert_eq!(h.admit(&good).await.decision, 1);
+        assert_eq!(h.admit(&good).await.decision, 1);
+        let reused = paid_request(2, token, "192.0.2.2");
+        assert_eq!(
+            h.admit(&reused).await.message.as_deref(),
+            Some("invalid cashu token")
+        );
+        let limited = paid_request(3, mint.token(&url, 2), "192.0.2.2");
+        assert_eq!(h.admit(&limited).await.decision, 2);
+        let small = paid_request(4, mint.token(&url, 1), "192.0.2.4");
+        assert_eq!(
+            h.admit(&small).await.message.as_deref(),
+            Some("invalid cashu token")
+        );
+        for error in [
+            anyhow!("secret backend error"),
+            QueueFull.into(),
+            QueueOverloaded.into(),
+            InvalidTicket::Invalid("private details").into(),
+        ] {
+            assert_eq!(
+                h.wallet_rejection(&missing, None, error, ADMISSION_UNAVAILABLE_RETRY)
+                    .decision,
+                2
+            );
+        }
+        let logs = std::fs::read_to_string(file.path()).unwrap();
+        let rows: Vec<_> = logs
+            .lines()
+            .filter(|l| l.contains("gas admission rejected"))
+            .collect();
+        let reasons = [
+            "missing_ticket",
+            "malformed_ticket",
+            "keyset_unavailable",
+            "ticket_reused",
+            "rate_limited",
+            "insufficient_amount",
+            "backend_unavailable",
+            "queue_full",
+            "queue_overloaded",
+            "invalid_ticket",
+        ];
+        assert_eq!(rows.len(), reasons.len());
+        assert!(rows[0].contains("kind=1059 event_ref=07070707"));
+        for (line, reason) in rows.iter().zip(reasons) {
+            assert!(line.ends_with(&format!("reason={reason}")));
+            for secret in [
+                "192.0.2.",
+                "private",
+                "secret",
+                "cashuB",
+                "recipient",
+                "0707070707",
+            ] {
+                assert!(!line.contains(secret));
+            }
+        }
+        server.abort();
     }
 
     #[tokio::test]

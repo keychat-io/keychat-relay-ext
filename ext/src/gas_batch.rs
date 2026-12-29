@@ -482,23 +482,20 @@ impl CashuWallet {
             .db
             .get_mint_keysets(parsed.mint.clone())
             .await?
-            .ok_or_else(|| anyhow!("keyset metadata unavailable; retry after refresh"))?;
+            .ok_or(KeysetUnavailable)?;
         let proofs = parsed
             .token
             .proofs(&keysets)
-            .map_err(|_| anyhow!("unknown proof keyset; retry after refresh"))?;
+            .map_err(|_| KeysetUnavailable)?;
         for proof in &proofs {
             let mut matching = keysets
                 .iter()
                 .filter(|key| key.id == proof.keyset_id)
                 .peekable();
-            ensure!(
-                matching.peek().is_some(),
-                "unknown proof keyset; retry after refresh"
-            );
+            ensure!(matching.peek().is_some(), KeysetUnavailable);
             ensure!(
                 matching.any(|key| key.unit == parsed.unit),
-                InvalidTicket("proof keyset unit mismatch")
+                InvalidTicket::Invalid("proof keyset unit mismatch")
             );
         }
         Ok(proofs)
@@ -509,7 +506,7 @@ impl CashuWallet {
             .db
             .get_mint_keysets(mint.clone())
             .await?
-            .ok_or_else(|| anyhow!("missing keyset metadata"))?;
+            .ok_or(KeysetUnavailable)?;
         let fees: HashMap<_, _> = keysets
             .into_iter()
             .map(|k| (k.id, k.input_fee_ppk))
@@ -607,7 +604,7 @@ impl CashuWallet {
         // Real gas IDs are full 32-byte hex; synthetic receipts cannot collide.
         ensure!(
             event.len() == 64 && event.bytes().all(|b| b.is_ascii_hexdigit()),
-            InvalidTicket("invalid gas event ID")
+            InvalidTicket::Invalid("invalid gas event ID")
         );
         let mut state = self.registration.lock().await;
         state.pending.configure(config);
@@ -637,7 +634,7 @@ impl CashuWallet {
                 .amount
                 .checked_sub(fee)
                 .is_some_and(|net| net >= price),
-            InvalidTicket("net payment amount is insufficient")
+            InvalidTicket::InsufficientAmount
         );
         let mut r = self.original_receipt(
             event,
@@ -651,13 +648,13 @@ impl CashuWallet {
             r.original.as_ref().unwrap().token.len() <= self.input_limits.max_token_bytes
                 && r.input_ys.len() <= self.input_limits.max_proofs
                 && r.amount <= self.input_limits.max_amount,
-            InvalidTicket("canonical admission exceeds input limits")
+            InvalidTicket::Invalid("canonical admission exceeds input limits")
         );
         for y in &r.input_ys {
             let key = hash(&[r.mint.to_string().as_bytes(), y.as_bytes()]);
             ensure!(
                 self.db.kv_read(NS, "proof-claims", &key).await?.is_none(),
-                InvalidTicket("proof already claimed")
+                InvalidTicket::AlreadyClaimed
             );
         }
         admission(pressure, overload_epoch)?;

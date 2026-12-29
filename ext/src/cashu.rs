@@ -54,11 +54,30 @@ pub struct CashuWallet {
     input_limits: InputLimits,
 }
 #[derive(Debug)]
-pub struct InvalidTicket(pub &'static str);
+pub struct KeysetUnavailable;
+
+impl std::fmt::Display for KeysetUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("proof keyset unavailable")
+    }
+}
+
+impl std::error::Error for KeysetUnavailable {}
+
+#[derive(Debug)]
+pub enum InvalidTicket {
+    Invalid(&'static str),
+    AlreadyClaimed,
+    InsufficientAmount,
+}
 
 impl std::fmt::Display for InvalidTicket {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        f.write_str(match self {
+            Self::Invalid(detail) => detail,
+            Self::AlreadyClaimed => "proof already claimed",
+            Self::InsufficientAmount => "net payment amount is insufficient",
+        })
     }
 }
 
@@ -500,37 +519,38 @@ impl CashuWallet {
         );
         let w = self
             .wallet(&parsed.mint, &parsed.unit)
-            .map_err(|_| InvalidTicket("mint/unit is not allow-listed"))?;
+            .map_err(|_| InvalidTicket::Invalid("mint/unit is not allow-listed"))?;
         // This is the first network access; only configured mint/unit wallets exist.
         w.keysets(KeysetLoadPolicy::Refresh).await?;
         let keysets = self
             .db
             .get_mint_keysets(parsed.mint.clone())
             .await?
-            .ok_or_else(|| anyhow!("missing mint keysets"))?;
+            .ok_or(KeysetUnavailable)?;
         let proofs = parsed
             .token
             .proofs(&keysets)
-            .map_err(|_| anyhow!("unknown or ambiguous proof keyset"))?;
+            .map_err(|_| KeysetUnavailable)?;
         for p in &proofs {
             let keyset = keysets
                 .iter()
                 .find(|k| k.id == p.keyset_id)
-                .ok_or_else(|| anyhow!("missing proof keyset metadata"))?;
+                .ok_or(KeysetUnavailable)?;
             if keyset.unit != parsed.unit {
-                return Err(InvalidTicket("proof keyset unit mismatch").into());
+                return Err(InvalidTicket::Invalid("proof keyset unit mismatch").into());
             }
         }
         let fee: u64 = w.get_proofs_fee(&proofs).await?.total.into();
         if parsed.amount.checked_sub(fee).is_none_or(|net| net < price) {
-            return Err(InvalidTicket("net payment amount is insufficient").into());
+            return Err(InvalidTicket::InsufficientAmount.into());
         }
         let _registration = self.registration.lock().await;
-        let ys = canonical_ys(&proofs).map_err(|_| InvalidTicket("invalid or duplicate proofs"))?;
+        let ys = canonical_ys(&proofs)
+            .map_err(|_| InvalidTicket::Invalid("invalid or duplicate proofs"))?;
         for y in &ys {
             let key = hash(&[parsed.mint.to_string().as_bytes(), y.as_bytes()]);
             if self.db.kv_read(NS, "proof-claims", &key).await?.is_some() {
-                return Err(InvalidTicket("proof is already bound to an event").into());
+                return Err(InvalidTicket::AlreadyClaimed.into());
             }
         }
         let mut r = self.original_receipt(
@@ -561,7 +581,7 @@ impl CashuWallet {
             )
             && self.definitively_failed(&r).await?
         {
-            return Err(InvalidTicket("mint rejected the original proofs").into());
+            return Err(InvalidTicket::Invalid("mint rejected the original proofs").into());
         }
         result
     }
