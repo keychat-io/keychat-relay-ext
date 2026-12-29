@@ -25,6 +25,18 @@ Tests use loopback-only temporary mints and generated test proofs. Read the
 service. Existing CDK 0.11, cashu-wallet SQLite or Redb databases must be preserved
 with their matching tools and must never be opened by this new runtime.
 
+## GAS author trust boundary
+
+For admitted kind 1059 events, the GAS stream forwards `author_pubkey` as the raw
+32-byte outer signing public key from `EventRequest.event.pubkey`. NIP-42 session
+identity is independent. Missing and incorrectly sized keys are omitted.
+
+The upstream relay verifies the canonical event ID and Schnorr signature for
+WebSocket events before sending the admission RPC. GAS relies on that verification
+and checks the key length. Restrict access to both RPCs to trusted peers.
+Consumers should use this metadata for push suppression only from explicitly
+trusted GAS sources whose upstream verification path has been verified.
+
 ## SAS public upload and download URLs
 
 SAS accepts two optional environment variables, loaded once at startup:

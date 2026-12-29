@@ -21,6 +21,8 @@ message EventInfo {
   optional bool mute = 4;
   // Present when the producer forwards the complete outer tag array.
   EventTags tags = 5;
+  // Raw 32-byte outer event author for kind 1059, as supplied by the trusted relay.
+  optional bytes author_pubkey = 6;
 }
 
 message EventTags { repeated EventTag entries = 1; }

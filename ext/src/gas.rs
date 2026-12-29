@@ -216,6 +216,8 @@ impl Authorization for Handler {
                                     })
                                     .collect(),
                             }),
+                            author_pubkey: (event.kind == 1059 && event.pubkey.len() == 32)
+                                .then(|| event.pubkey.clone()),
                         }],
                     });
                 }
@@ -271,6 +273,22 @@ impl Subscription for Handler {
 mod tests {
     use super::*;
     use cdk::nuts::CurrencyUnit;
+    use futures::FutureExt;
+
+    fn event(kind: u64, tags: &[&[&str]]) -> ga::Event {
+        ga::Event {
+            id: vec![7; 32],
+            kind,
+            tags: tags
+                .iter()
+                .map(|values| ga::event::TagEntry {
+                    values: values.iter().map(|value| (*value).to_owned()).collect(),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
     fn request(kind: u64, token: Option<String>) -> EventRequest {
         EventRequest {
             event: Some(ga::Event {
@@ -286,7 +304,7 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn gas_mute_forwarding_is_kind_and_tag_scoped() {
+    async fn gas_forwards_outer_metadata_on_the_existing_subscription() {
         let (wallet, _mint, url, _dir, server) = cashu::tests::fixture(CurrencyUnit::Sat, 0).await;
         let mut config: Config = toml::from_str(include_str!("../gas.toml")).unwrap();
         config.fee.mints = vec![url];
@@ -301,7 +319,14 @@ mod tests {
                 events: tokio::sync::broadcast::channel(10),
             }),
         };
-        let mut sub = handler.state.events.0.subscribe();
+        let mut events = handler
+            .events(tonic::Request::new(EventsRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+
+        let author = vec![0x8f; 32];
+        let auth_pubkey = vec![0x42; 32];
         let cases: &[(u64, &[&[&str]], bool)] = &[
             (1059, &[&["mute", "1"]], true),
             (
@@ -309,52 +334,99 @@ mod tests {
                 &[
                     &["future", "", "é"],
                     &[],
+                    &["Mute", "1"],
                     &["mute", "1"],
+                    &[
+                        "push_filter",
+                        "5d5e1838db231f09e817d448aed85a32187d46a2e489063caebb720f71729df5",
+                    ],
                     &["future", "", "é"],
                 ],
                 true,
             ),
-            (1059, &[], false),
-            (1059, &[&["Mute", "1"]], false),
-            (1059, &[&["mute", " 1"]], false),
-            (1059, &[&["mute", "1", "extra"]], false),
-            (1059, &[&["mute", "1"], &["mute"]], false),
-            (1059, &[&["mute", "1"], &["mute", "1"]], false),
             (1, &[&["mute", "1"]], false),
             (u64::from(u32::MAX) + 1 + 1059, &[&["mute", "1"]], false),
+            (1059, &[], false),
+            (1059, &[&["Mute", "1"]], false),
+            (1059, &[&["mute"]], false),
+            (1059, &[&["mute", "true"]], false),
+            (1059, &[&["mute", " 1"]], false),
+            (1059, &[&["mute", "1", "extra"]], false),
+            (1059, &[&["mute", "1"], &["mute", "1"]], false),
+            (1059, &[&["mute", "1"], &["mute"]], false),
+            (1059, &[&["mute"], &["mute", "1"]], false),
         ];
-        for &(kind, tags, mute) in cases {
-            let mut request = request(kind, None);
-            let event = request.event.as_mut().unwrap();
-            event
-                .tags
-                .extend(tags.iter().map(|values| ga::event::TagEntry {
-                    values: values.iter().map(|value| (*value).to_owned()).collect(),
-                }));
-            let expected_tags = event.tags.clone();
+        for &(kind, mute_tags, mute) in cases {
+            let mut tags = vec![&["p"][..], &["p", "first", "second"], &["p", "ignored"]];
+            tags.extend_from_slice(mute_tags);
+            let mut event = event(kind, &tags);
+            event.pubkey = author.clone();
             let reply = handler
-                .event_admit(tonic::Request::new(request))
+                .event_admit(tonic::Request::new(EventRequest {
+                    event: Some(event),
+                    auth_pubkey: Some(auth_pubkey.clone()),
+                    ..Default::default()
+                }))
                 .await
                 .unwrap()
                 .into_inner();
             assert_eq!(reply.decision, 1);
-            let batch = sub.try_recv().unwrap();
+            let batch = events.next().now_or_never().unwrap().unwrap().unwrap();
             assert_eq!(batch.items.len(), 1);
             let info = &batch.items[0];
             assert_eq!(info.id, "07".repeat(32));
-            assert_eq!(info.to, ["recipient"]);
+            assert_eq!(info.to, ["first", "second"]);
             assert_eq!(info.kind, Some(kind.min(u64::from(u32::MAX)) as u32));
             assert_eq!(info.mute, Some(mute), "kind {kind}");
+            assert_eq!(
+                info.author_pubkey.as_deref(),
+                (kind == 1059).then_some(author.as_slice())
+            );
             let forwarded = info.tags.as_ref().unwrap();
-            assert_eq!(forwarded.entries.len(), expected_tags.len());
-            for (index, (actual, expected)) in
-                forwarded.entries.iter().zip(&expected_tags).enumerate()
-            {
+            assert_eq!(forwarded.entries.len(), tags.len());
+            for (index, (actual, expected)) in forwarded.entries.iter().zip(&tags).enumerate() {
                 assert!(
-                    actual.values == expected.values,
+                    actual
+                        .values
+                        .iter()
+                        .map(String::as_str)
+                        .eq(expected.iter().copied()),
                     "forwarded tag differs at index {index}"
                 );
             }
+        }
+
+        for len in [0, 31, 33, 64] {
+            let mut event = event(1059, &[&["p", "recipient"]]);
+            event.pubkey = vec![b'a'; len];
+            let reply = handler
+                .event_admit(tonic::Request::new(EventRequest {
+                    event: Some(event),
+                    auth_pubkey: Some(auth_pubkey.clone()),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(reply.decision, 1);
+            let batch = events.next().now_or_never().unwrap().unwrap().unwrap();
+            assert_eq!(batch.items[0].author_pubkey, None, "key length {len}");
+        }
+
+        for (event, decision) in [
+            (event(4, &[&["p", "recipient"], &["mute", "1"]]), 2),
+            (event(1059, &[&["p"], &["mute", "1"]]), 1),
+        ] {
+            let reply = handler
+                .event_admit(tonic::Request::new(EventRequest {
+                    event: Some(event),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(reply.decision, decision);
+            assert!(events.next().now_or_never().is_none());
         }
         server.abort();
     }
