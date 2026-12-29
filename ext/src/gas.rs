@@ -82,7 +82,18 @@ impl State {
 pub struct Handler {
     state: Arc<State>,
 }
-// Log only a fixed reason and the same eight hex characters as the Relay.
+// Match Keychat's outer clientv discovery hint. It cannot identify the sender.
+fn has_clientv2(event: &ga::Event) -> bool {
+    event.tags.iter().any(|tag| {
+        matches!(tag.values.as_slice(), [name, value, ..]
+            if name == "clientv" && value.parse::<u32>().is_ok_and(|v| v >= 2))
+    })
+}
+
+fn ticket(event: &ga::Event) -> Option<&str> {
+    event.cashu.as_deref().filter(|s| !s.is_empty())
+}
+
 // Ticket contents, user identifiers, IPs and wallet errors must stay out of this log.
 fn deny(request: &EventRequest, reason: &'static str, message: &str) -> EventReply {
     let event = request.event.as_ref();
@@ -93,6 +104,9 @@ fn deny(request: &EventRequest, reason: &'static str, message: &str) -> EventRep
         kind = event.map(|e| e.kind),
         event_ref = %event_ref.as_deref().unwrap_or("unknown"),
         reason = %reason,
+        clientv2 = event.is_some_and(has_clientv2),
+        has_cashu = event.and_then(ticket).is_some(),
+        has_auth = request.auth_pubkey.as_ref().is_some_and(|key| key.len() == 32),
         "gas admission rejected"
     );
 
@@ -221,7 +235,7 @@ impl Handler {
                     );
                 }
             }
-            let Some(token) = event.cashu.as_ref().filter(|t| !t.is_empty()) else {
+            let Some(token) = ticket(event) else {
                 return deny(request, "missing_ticket", "please pay by cashu");
             };
             let parsed = match cashu::parse_token(token, &conf.input) {
@@ -447,6 +461,27 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn clientv2_matches_numeric_discovery_tags_only() {
+        assert!(!has_clientv2(&event(
+            1059,
+            &[
+                &[],
+                &["clientv"],
+                &["client", "v2"],
+                &["clientv", "1", "2"],
+                &["clientv", "v2"],
+                &["ClientV", "2"],
+                &["clientv", "4294967296"]
+            ]
+        )));
+        assert!(has_clientv2(&event(1059, &[&["clientv", "2"]])));
+        assert!(has_clientv2(&event(
+            1059,
+            &[&["clientv", "1"], &["clientv", "3", "extra"]]
+        )));
+    }
+
     #[tokio::test]
     async fn admission_logs_classify_rejections_without_leaking_payment_or_identity() {
         let (wallet, mint, url, _dir, server) =
@@ -474,11 +509,27 @@ mod tests {
         let mut missing = request(1059, None);
         missing.ip_addr = Some("192.0.2.3".into());
         missing.event.as_mut().unwrap().content = "private-content".into();
+        missing.event.as_mut().unwrap().pubkey = vec![0xab; 32];
         assert_eq!(
             h.admit(&missing).await.message.as_deref(),
             Some("please pay by cashu")
         );
-        let malformed = request(1059, Some("cashuBsecret".into()));
+        let mut empty = request(1059, Some(String::new()));
+        empty.auth_pubkey = Some(vec![0xcd; 32]);
+        empty
+            .event
+            .as_mut()
+            .unwrap()
+            .tags
+            .push(ga::event::TagEntry {
+                values: vec!["clientv".into(), "2".into(), "private-tag".into()],
+            });
+        assert_eq!(
+            h.admit(&empty).await.message.as_deref(),
+            Some("please pay by cashu")
+        );
+        let mut malformed = request(1059, Some("cashuBsecret".into()));
+        malformed.auth_pubkey = Some(vec![0xef; 31]);
         assert_eq!(h.admit(&malformed).await.decision, 2);
         let token = mint.token(&url, 2);
         let good = paid_request(1, token.clone(), "192.0.2.2");
@@ -517,6 +568,7 @@ mod tests {
             .collect();
         let reasons = [
             "missing_ticket",
+            "missing_ticket",
             "malformed_ticket",
             "keyset_unavailable",
             "ticket_reused",
@@ -529,9 +581,17 @@ mod tests {
         ];
         assert_eq!(rows.len(), reasons.len());
         assert!(rows[0].contains("kind=1059 event_ref=07070707"));
-        for (line, reason) in rows.iter().zip(reasons) {
-            assert!(line.ends_with(&format!("reason={reason}")));
+        for (i, (line, reason)) in rows.iter().zip(reasons).enumerate() {
+            let flags = match i {
+                1 => "clientv2=true has_cashu=false has_auth=true",
+                2..=6 => "clientv2=false has_cashu=true has_auth=false",
+                _ => "clientv2=false has_cashu=false has_auth=false",
+            };
+            assert!(line.ends_with(&format!("reason={reason} {flags}")));
             for secret in [
+                "abababab",
+                "cdcdcdcd",
+                "205, 205",
                 "192.0.2.",
                 "private",
                 "secret",

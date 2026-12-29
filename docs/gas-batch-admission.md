@@ -48,10 +48,17 @@ free slots, so cumulative losses can exceed the value of one full queue.
 
 At INFO level every denied EventAdmit emits `gas admission rejected` with
 `kind` when available, `event_ref` (the Relay's eight hex digits, or
-`unknown`), and a fixed `reason`. Match time, kind and prefix against
+`unknown`), a fixed `reason` and three booleans. Match time, kind and prefix against
 `GRPC rejected event`. Prefixes can collide. These records count attempts,
 including retries. They do not establish who sent the event or whether a
 wallet deducted funds. A transport failure can precede any GAS decision.
+
+- `clientv2` follows Keychat's discovery convention. At least one outer
+  `clientv` tag has a numeric second element of 2 or higher. Anyone can
+  supply this tag, and a missing tag cannot rule out a Keychat client.
+- `has_cashu` means the ticket field was nonempty, even if parsing failed.
+- `has_auth` means the trusted Relay supplied a 32-byte NIP-42 session key.
+  GAS does not infer authentication from the outer event's signing key.
 
 | Reason | Meaning |
 | --- | --- |
