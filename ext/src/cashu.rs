@@ -2,7 +2,7 @@
 use crate::config::{Config, InputLimits};
 use cdk::{
     mint_url::MintUrl,
-    nuts::{CurrencyUnit, PreMintSecrets, Proofs, State, Token},
+    nuts::{CurrencyUnit, PreMintSecrets, Proofs, PublicKey, State, Token},
     wallet::{BaseHttpClient, HttpClient, MintConnector, ReceiveOptions, WalletBuilder},
     Wallet,
 };
@@ -10,7 +10,7 @@ use cdk_common::{
     database::{self, WalletDatabase},
     wallet::{
         KeysetLoadPolicy, OperationData, ReceiveSagaState, Transaction, TransactionDirection,
-        TransactionStatus, WalletSagaState,
+        TransactionId, TransactionStatus, WalletSagaState,
     },
     ProofsMethods,
 };
@@ -35,6 +35,7 @@ const MAX_PAYMENT_WORKERS: usize = 64;
 
 pub struct CashuWallet {
     pub db: Database,
+    history: Option<history::TransactionHistory>,
     wallets: BTreeMap<(String, String), Wallet>,
     gate: Mutex<()>,
     workers: Arc<Semaphore>,
@@ -45,6 +46,17 @@ pub struct CashuWallet {
     batch_wake: tokio::sync::Notify,
     input_limits: InputLimits,
 }
+#[derive(Debug)]
+pub struct InvalidTicket(pub &'static str);
+
+impl std::fmt::Display for InvalidTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for InvalidTicket {}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Receipt {
     pub event: String,
@@ -242,9 +254,13 @@ impl CashuWallet {
         };
         let identity = hash(&[b"cdk018-receive-only-v1", scope.as_bytes(), seed.as_ref()]);
         let lock = lock_database(&conf.database, &identity)?;
-        let db: Database = Arc::new(
-            cdk_sqlite::WalletSqliteDatabase::new(std::path::PathBuf::from(&conf.database)).await?,
-        );
+        let path = std::path::PathBuf::from(&conf.database);
+        let db: Database = Arc::new(cdk_sqlite::WalletSqliteDatabase::new(path.clone()).await?);
+        let history = if gas {
+            Some(history::TransactionHistory::open(path).await?)
+        } else {
+            None
+        };
         let mut rules: Vec<_> = conf
             .mints()
             .iter()
@@ -284,6 +300,7 @@ impl CashuWallet {
         }
         let this = Arc::new(Self {
             db,
+            history,
             wallets,
             gate: Mutex::new(()),
             workers: Arc::new(Semaphore::new(MAX_PAYMENT_WORKERS)),
@@ -424,7 +441,9 @@ impl CashuWallet {
             self.db.get_incomplete_sagas().await?.is_empty(),
             "another receive requires reconciliation before a new payment"
         );
-        let w = self.wallet(&parsed.mint, &parsed.unit)?;
+        let w = self
+            .wallet(&parsed.mint, &parsed.unit)
+            .map_err(|_| InvalidTicket("mint/unit is not allow-listed"))?;
         // This is the first network access; only configured mint/unit wallets exist.
         w.keysets(KeysetLoadPolicy::Refresh).await?;
         let keysets = self
@@ -437,29 +456,25 @@ impl CashuWallet {
             .proofs(&keysets)
             .map_err(|_| anyhow!("unknown or ambiguous proof keyset"))?;
         for p in &proofs {
-            ensure!(
-                keysets
-                    .iter()
-                    .any(|k| k.id == p.keyset_id && k.unit == parsed.unit),
-                "proof keyset unit mismatch"
-            );
+            let keyset = keysets
+                .iter()
+                .find(|k| k.id == p.keyset_id)
+                .ok_or_else(|| anyhow!("missing proof keyset metadata"))?;
+            if keyset.unit != parsed.unit {
+                return Err(InvalidTicket("proof keyset unit mismatch").into());
+            }
         }
         let fee: u64 = w.get_proofs_fee(&proofs).await?.total.into();
-        ensure!(
-            parsed
-                .amount
-                .checked_sub(fee)
-                .is_some_and(|net| net >= price),
-            "net payment amount is insufficient"
-        );
+        if parsed.amount.checked_sub(fee).is_none_or(|net| net < price) {
+            return Err(InvalidTicket("net payment amount is insufficient").into());
+        }
         let _registration = self.registration.lock().await;
-        let ys = canonical_ys(&proofs)?;
+        let ys = canonical_ys(&proofs).map_err(|_| InvalidTicket("invalid or duplicate proofs"))?;
         for y in &ys {
             let key = hash(&[parsed.mint.to_string().as_bytes(), y.as_bytes()]);
-            ensure!(
-                self.db.kv_read(NS, "proof-claims", &key).await?.is_none(),
-                "proof is already bound to an event"
-            );
+            if self.db.kv_read(NS, "proof-claims", &key).await?.is_some() {
+                return Err(InvalidTicket("proof is already bound to an event").into());
+            }
         }
         let mut r = self.original_receipt(
             event.into(),
@@ -472,7 +487,26 @@ impl CashuWallet {
         self.save(&r).await?;
         self.claim_original(&r).await?;
         drop(_registration);
-        self.receive_original(&mut r).await
+        let result = self.receive_original(&mut r).await;
+        if self.history.is_some()
+            && matches!(
+                result
+                    .as_ref()
+                    .err()
+                    .and_then(|e| e.downcast_ref::<cdk::Error>()),
+                Some(
+                    cdk::Error::DHKE(cdk::dhke::Error::TokenNotVerified)
+                        | cdk::Error::SignatureMissingOrInvalid
+                        | cdk::Error::P2PKConditionsNotMet(_)
+                        | cdk::Error::InvalidSpendConditions(_)
+                        | cdk::Error::DuplicateInputs
+                )
+            )
+            && self.definitively_failed(&r).await?
+        {
+            return Err(InvalidTicket("mint rejected the original proofs").into());
+        }
+        result
     }
     fn original_binding(&self, r: &Receipt, token: &str) -> String {
         hash(&[
@@ -539,17 +573,18 @@ impl CashuWallet {
         }
         // Check the whole set first. Partial writes can then be completed after
         // restart, but another event's claim is never overwritten.
+        let mut unclaimed = Vec::new();
         for y in &r.input_ys {
             let key = hash(&[r.mint.to_string().as_bytes(), y.as_bytes()]);
-            if let Some(owner) = self.db.kv_read(NS, "proof-claims", &key).await? {
-                ensure!(
+            match self.db.kv_read(NS, "proof-claims", &key).await? {
+                Some(owner) => ensure!(
                     owner == r.event.as_bytes(),
                     "original proof belongs to another event"
-                );
+                ),
+                None => unclaimed.push(key),
             }
         }
-        for y in &r.input_ys {
-            let key = hash(&[r.mint.to_string().as_bytes(), y.as_bytes()]);
+        for key in unclaimed {
             self.db
                 .kv_write(NS, "proof-claims", &key, r.event.as_bytes())
                 .await?;
@@ -591,7 +626,12 @@ impl CashuWallet {
         self.save(r).await?;
         Ok(net)
     }
-    async fn continue_unstarted(&self, r: &mut Receipt, proofs: &Proofs) -> anyhow::Result<bool> {
+    async fn continue_unstarted(
+        &self,
+        r: &mut Receipt,
+        proofs: &Proofs,
+        related: &[Transaction],
+    ) -> anyhow::Result<bool> {
         if r.recovery_outputs.is_some() || r.transaction_id.is_some() {
             return Ok(false);
         }
@@ -601,14 +641,10 @@ impl CashuWallet {
         // Evidence of *any* related transaction, including Failed or a partial
         // input set, prohibits creating a new operation. CDK 0.18 durably writes
         // a Pending transaction before post_swap; this receiver never prunes it.
-        let txs = self
-            .db
-            .list_transactions(Some(r.mint.clone()), None, None)
-            .await?;
-        if txs.iter().any(|t| {
-            t.ys.iter().any(|y| r.input_ys.contains(&y.to_string()))
-                && !self.resolved_parent_transaction(r, t)
-        }) {
+        if related
+            .iter()
+            .any(|t| !self.resolved_parent_transaction(r, t))
+        {
             return Ok(false);
         }
         let ys = proofs.ys()?;
@@ -632,7 +668,21 @@ impl CashuWallet {
             {
                 return Ok(false);
             }
-            if self.db.get_saga(&op).await?.is_some() || txs.iter().any(|t| t.saga_id == Some(op)) {
+            if self.db.get_saga(&op).await?.is_some() {
+                return Ok(false);
+            }
+            let has_transaction = if let Some(history) = &self.history {
+                history
+                    .has_saga_transaction(&r.mint, op.to_string())
+                    .await?
+            } else {
+                self.db
+                    .list_transactions(Some(r.mint.clone()), None, None)
+                    .await?
+                    .iter()
+                    .any(|t| t.saga_id == Some(op))
+            };
+            if has_transaction {
                 return Ok(false);
             }
             let reserved = self.db.get_reserved_proofs(&op).await?;
@@ -656,28 +706,114 @@ impl CashuWallet {
         self.receive_original(r).await?;
         Ok(true)
     }
-    async fn matching_transaction(&self, r: &Receipt) -> anyhow::Result<Option<Transaction>> {
-        let txs = self
-            .db
-            .list_transactions(
-                Some(r.mint.clone()),
-                Some(TransactionDirection::Incoming),
-                Some(r.unit.clone()),
-            )
-            .await?;
-        let matches: Vec<_> = txs
-            .into_iter()
-            .filter(|t| {
-                let mut ys: Vec<_> = t.ys.iter().map(ToString::to_string).collect();
-                ys.sort();
-                ys == r.input_ys && t.quote_id.is_none() && t.status != TransactionStatus::Failed
-            })
-            .collect();
+    async fn related_transactions(&self, r: &Receipt) -> anyhow::Result<Vec<Transaction>> {
+        let ys = r
+            .input_ys
+            .iter()
+            .map(|y| y.parse::<PublicKey>())
+            .collect::<Result<HashSet<_>, _>>()?;
+        if let Some(history) = &self.history {
+            let mut related = Vec::new();
+            for id in history
+                .by_proofs(ys.iter().map(PublicKey::to_bytes).collect())
+                .await?
+            {
+                let tx = self
+                    .db
+                    .get_transaction(id)
+                    .await?
+                    .ok_or_else(|| anyhow!("indexed CDK transaction is missing"))?;
+                ensure!(
+                    tx.id() == id && tx.ys.iter().any(|y| ys.contains(y)),
+                    "indexed CDK transaction identity mismatch"
+                );
+                if tx.mint_url == r.mint {
+                    related.push(tx);
+                }
+            }
+            Ok(related)
+        } else {
+            Ok(self
+                .db
+                .list_transactions(Some(r.mint.clone()), None, None)
+                .await?
+                .into_iter()
+                .filter(|t| t.ys.iter().any(|y| ys.contains(y)))
+                .collect())
+        }
+    }
+
+    fn exact_receive_transaction(&self, r: &Receipt, tx: &Transaction) -> bool {
+        if tx.mint_url != r.mint
+            || tx.unit != r.unit
+            || tx.direction != TransactionDirection::Incoming
+            || tx.quote_id.is_some()
+            || tx.ys.len() != r.input_ys.len()
+        {
+            return false;
+        }
+        let mut ys: Vec<_> = tx.ys.iter().map(ToString::to_string).collect();
+        ys.sort();
+        ys == r.input_ys
+    }
+
+    fn validate_transaction_binding(&self, r: &Receipt, tx: &Transaction) -> anyhow::Result<()> {
+        // Early CDK recovery can recreate a missing transaction without metadata.
+        // When present, these fields must agree with the exact proof binding.
+        for (name, expected) in [
+            ("keychat_event", &r.event),
+            ("keychat_scope", &self.scope),
+            ("keychat_proofs", &r.fingerprint),
+        ] {
+            ensure!(
+                tx.metadata.get(name).is_none_or(|value| value == expected),
+                "CDK receive transaction binding mismatch"
+            );
+        }
+        if let Some(id) = &r.transaction_id {
+            ensure!(
+                tx.id() == id.parse()?,
+                "recorded CDK transaction identity mismatch"
+            );
+        }
+        Ok(())
+    }
+
+    fn unique_receive_transaction<'a>(
+        &self,
+        r: &Receipt,
+        related: &'a [Transaction],
+    ) -> anyhow::Result<Option<&'a Transaction>> {
+        let mut matches = related.iter().filter(|t| {
+            self.exact_receive_transaction(r, t) && t.status != TransactionStatus::Failed
+        });
+        let matching = matches.next();
         ensure!(
-            matches.len() <= 1,
+            matches.next().is_none(),
             "ambiguous receive operations; manual reconciliation required"
         );
-        Ok(matches.into_iter().next())
+        if let Some(tx) = matching {
+            self.validate_transaction_binding(r, tx)?;
+        }
+        Ok(matching)
+    }
+
+    async fn matching_transaction(&self, r: &Receipt) -> anyhow::Result<Option<Transaction>> {
+        // Finalization only needs the confirmed transaction for collection logs.
+        // Unconfirmed receipts must still check all candidates for ambiguity.
+        if let Some(id) = r.transaction_id.as_ref().filter(|_| r.paid) {
+            let Some(tx) = self.db.get_transaction(id.parse()?).await? else {
+                return Ok(None);
+            };
+            ensure!(
+                self.exact_receive_transaction(r, &tx) && tx.status == TransactionStatus::Completed,
+                "recorded CDK receive transaction is unconfirmed"
+            );
+            self.validate_transaction_binding(r, &tx)?;
+            return Ok(Some(tx));
+        }
+        let related = self.related_transactions(r).await?;
+        Ok(self.unique_receive_transaction(r, &related)?.cloned())
     }
     async fn reconcile(&self, event: &str) -> anyhow::Result<bool> {
         let Some(mut r) = self.load(event).await? else {
@@ -819,7 +955,8 @@ impl CashuWallet {
             )));
             recovery_wallet.recover_incomplete_sagas().await?;
         }
-        if let Some(tx) = self.matching_transaction(&r).await? {
+        let related = self.related_transactions(&r).await?;
+        if let Some(tx) = self.unique_receive_transaction(&r, &related)? {
             if tx.status != TransactionStatus::Completed
                 || u64::from(tx.amount) < r.price
                 || u64::from(tx.amount) > r.amount
@@ -856,7 +993,8 @@ impl CashuWallet {
             self.save(&r).await?;
             return Ok(true);
         }
-        self.continue_unstarted(&mut r, &original_proofs).await
+        self.continue_unstarted(&mut r, &original_proofs, &related)
+            .await
     }
 }
 fn canonical_ys(proofs: &Proofs) -> anyhow::Result<Vec<String>> {
@@ -880,5 +1018,9 @@ mod fault_db;
 #[path = "cashu_recovery_transport.rs"]
 mod recovery_transport;
 
+#[path = "cashu_history.rs"]
+mod history;
+
 #[path = "gas_batch.rs"]
 mod batch;
+pub use batch::{QueueFull, QueuePressure};

@@ -2,8 +2,10 @@
 
 `keychat-relay-gas` authorizes paid Nostr events through the existing EventAdmit
 gRPC API. It accepts configured legacy sat or stamp rules. The gas template enables
-fast durable ticket reservation, then one merged CDK 0.18 receive per ten events
-or a 30-second tail flush. A permit can precede collection. Omitted batching
+fast durable ticket reservation and groups up to 50 events per CDK 0.18 receive.
+The oldest waiting event becomes eligible after 10 seconds. Each mint and unit
+can have up to 10,000 outstanding events, including those in flight.
+A permit can precede collection. Omitted batching
 configuration preserves synchronous confirmed-receipt admission. The wallet and
 queue use one new SQLite database owned by one process. Read the
 [batch admission design](docs/gas-batch-admission.md) for bounds and recovery.

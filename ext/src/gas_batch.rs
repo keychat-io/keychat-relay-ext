@@ -1,16 +1,323 @@
 //! Gas-only durable admission and one bounded settlement scheduler.
 use super::*;
 use crate::config::BatchConfig;
-use std::collections::{BTreeSet, HashMap};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fmt,
+    ops::Bound::{Excluded, Unbounded},
+};
+
+type BucketKey = (String, String);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum QueuePressure {
+    Normal,
+    Half,
+    High,
+    Critical,
+    Full,
+}
+
+impl QueuePressure {
+    fn at(pending: usize, capacity: usize) -> Self {
+        let (pending, capacity) = (pending as u128, capacity as u128);
+        if pending >= capacity {
+            Self::Full
+        } else if pending * 100 >= capacity * 95 {
+            Self::Critical
+        } else if pending * 100 >= capacity * 80 {
+            Self::High
+        } else if pending * 2 >= capacity {
+            Self::Half
+        } else {
+            Self::Normal
+        }
+    }
+
+    fn threshold(self) -> u8 {
+        match self {
+            Self::Normal => 0,
+            Self::Half => 50,
+            Self::High => 80,
+            Self::Critical => 95,
+            Self::Full => 100,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct QueueFull;
+
+impl fmt::Display for QueueFull {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("pending payment queue is full")
+    }
+}
+
+impl std::error::Error for QueueFull {}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BatchSchedule {
+    size: usize,
+    capacity: usize,
+}
+
+#[derive(Clone, Copy)]
+enum BucketSchedule {
+    Waiting(u64), // age of the oldest unassigned event
+    Runnable { order: u64, aged: bool },
+}
+
+#[derive(Default)]
+struct PendingBucket {
+    pending: usize,
+    unassigned: BTreeSet<(u64, String)>,
+    schedule: Option<BucketSchedule>,
+    overload_epoch: u64,
+}
+
+// The original tokens and proof lists remain durable. Only one group of full
+// receipts is loaded for assignment, irrespective of the size of the backlog.
+struct PendingReceipt {
+    bucket: BucketKey,
+    at: u64,
+    assigned: bool,
+    proof_count: usize,
+    token_bytes: usize,
+    amount: u64,
+}
+
+#[derive(Default)]
+struct PendingQueue {
+    receipts: BTreeMap<String, PendingReceipt>,
+    buckets: BTreeMap<BucketKey, PendingBucket>,
+    waiting: BTreeSet<(u64, BucketKey)>,
+    runnable: BTreeSet<(u64, BucketKey)>,
+    schedule: Option<BatchSchedule>,
+    ready_sequence: u64,
+    overload_sequence: u64,
+}
+
+fn bucket_key(mint: &MintUrl, unit: &CurrencyUnit) -> BucketKey {
+    (mint.to_string(), unit.to_string())
+}
+
+impl PendingQueue {
+    fn len(&self) -> usize {
+        self.receipts.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.receipts.is_empty()
+    }
+
+    fn pressure(&self, key: &BucketKey, capacity: usize) -> (QueuePressure, u64) {
+        let (pending, epoch) = self
+            .buckets
+            .get(key)
+            .map_or((0, 0), |bucket| (bucket.pending, bucket.overload_epoch));
+        (QueuePressure::at(pending, capacity), epoch)
+    }
+
+    fn configure(&mut self, config: &BatchConfig) {
+        let schedule = BatchSchedule {
+            size: config.size,
+            capacity: config.max_pending,
+        };
+        if self.schedule != Some(schedule) {
+            self.schedule = Some(schedule);
+            let keys: Vec<_> = self.buckets.keys().cloned().collect();
+            for key in keys {
+                self.reschedule(&key, false);
+            }
+        }
+    }
+
+    fn reschedule(&mut self, key: &BucketKey, rotate: bool) {
+        let Some(schedule) = self.schedule else {
+            return;
+        };
+        let bucket = self.buckets.get_mut(key).unwrap();
+        let pressure = QueuePressure::at(bucket.pending, schedule.capacity);
+        if pressure < QueuePressure::High {
+            bucket.overload_epoch = 0;
+        } else if bucket.overload_epoch == 0 {
+            self.overload_sequence += 1;
+            bucket.overload_epoch = self.overload_sequence;
+        }
+        let old = bucket.schedule.take();
+        match old {
+            Some(BucketSchedule::Waiting(at)) => self.waiting.remove(&(at, key.clone())),
+            Some(BucketSchedule::Runnable { order, .. }) => {
+                self.runnable.remove(&(order, key.clone()))
+            }
+            None => false,
+        };
+        let Some((at, _)) = bucket.unassigned.first() else {
+            return;
+        };
+        let aged = !rotate && matches!(old, Some(BucketSchedule::Runnable { aged: true, .. }));
+        if aged || bucket.unassigned.len() >= schedule.size || pressure >= QueuePressure::Half {
+            let order = match old {
+                Some(BucketSchedule::Runnable { order, .. }) if !rotate => order,
+                _ => {
+                    self.ready_sequence += 1;
+                    self.ready_sequence
+                }
+            };
+            bucket.schedule = Some(BucketSchedule::Runnable { order, aged });
+            self.runnable.insert((order, key.clone()));
+        } else {
+            bucket.schedule = Some(BucketSchedule::Waiting(*at));
+            self.waiting.insert((*at, key.clone()));
+        }
+    }
+
+    fn insert(&mut self, receipt: &Receipt) {
+        let key = bucket_key(&receipt.mint, &receipt.unit);
+        let bucket = self.buckets.entry(key.clone()).or_default();
+        let at = receipt.queued_at.unwrap();
+        bucket.pending += 1;
+        if receipt.batch_id.is_none() {
+            bucket.unassigned.insert((at, receipt.event.clone()));
+        }
+        self.receipts.insert(
+            receipt.event.clone(),
+            PendingReceipt {
+                bucket: key.clone(),
+                at,
+                assigned: receipt.batch_id.is_some(),
+                proof_count: receipt.input_ys.len(),
+                token_bytes: receipt.original.as_ref().map_or(0, |r| r.token.len()),
+                amount: receipt.amount,
+            },
+        );
+        self.reschedule(&key, false);
+    }
+
+    fn assign(&mut self, id: &str) {
+        let Some(receipt) = self.receipts.get_mut(id) else {
+            return;
+        };
+        receipt.assigned = true;
+        self.buckets
+            .get_mut(&receipt.bucket)
+            .unwrap()
+            .unassigned
+            .remove(&(receipt.at, id.to_owned()));
+    }
+
+    fn remove(&mut self, id: &str) {
+        let Some(receipt) = self.receipts.remove(id) else {
+            return;
+        };
+        let key = receipt.bucket;
+        let bucket = self.buckets.get_mut(&key).unwrap();
+        bucket.pending -= 1;
+        if !receipt.assigned {
+            bucket.unassigned.remove(&(receipt.at, id.to_owned()));
+        }
+        let empty = bucket.pending == 0;
+        self.reschedule(&key, false);
+        if empty {
+            self.buckets.remove(&key);
+        }
+    }
+
+    fn age_due(&self, at: u64, wait: u64) -> bool {
+        self.waiting
+            .first()
+            .is_some_and(|(oldest, _)| at.saturating_sub(*oldest) >= wait)
+    }
+
+    fn has_runnable(&self, at: u64, wait: u64) -> bool {
+        !self.runnable.is_empty() || self.age_due(at, wait)
+    }
+
+    fn bucket_runnable(&self, key: &BucketKey) -> bool {
+        matches!(
+            self.buckets.get(key).and_then(|bucket| bucket.schedule),
+            Some(BucketSchedule::Runnable { .. })
+        )
+    }
+
+    fn next_bucket(&mut self, at: u64, wait: u64) -> Option<BucketKey> {
+        // Promote a due tail ahead of future turns for hot buckets. Promoting
+        // one per tick bounds lock time even with many configured mint/units.
+        if self.age_due(at, wait) {
+            let (_, key) = self.waiting.pop_first().unwrap();
+            self.ready_sequence += 1;
+            self.buckets.get_mut(&key).unwrap().schedule = Some(BucketSchedule::Runnable {
+                order: self.ready_sequence,
+                aged: true,
+            });
+            self.runnable.insert((self.ready_sequence, key));
+        }
+        let (_, key) = self.runnable.pop_first()?;
+        let bucket = self.buckets.get_mut(&key).unwrap();
+        let aged = matches!(
+            bucket.schedule,
+            Some(BucketSchedule::Runnable { aged: true, .. })
+        );
+        // Rotate before any fallible work so an invalid oldest group cannot
+        // hold up an otherwise ready mint or unit on the following tick.
+        self.ready_sequence += 1;
+        bucket.schedule = Some(BucketSchedule::Runnable {
+            order: self.ready_sequence,
+            aged,
+        });
+        self.runnable.insert((self.ready_sequence, key.clone()));
+        Some(key)
+    }
+
+    fn report_pressure(&self, key: &BucketKey, previous: QueuePressure, at: u64) {
+        let capacity = self.schedule.unwrap().capacity;
+        let Some(bucket) = self.buckets.get(key) else {
+            return;
+        };
+        let pressure = QueuePressure::at(bucket.pending, capacity);
+        if pressure > previous {
+            let mint_bucket = hash(&[key.0.as_bytes()]);
+            warn!(
+                mint_bucket = %&mint_bucket[..12],
+                unit = %key.1,
+                threshold_percent = pressure.threshold(),
+                pending = bucket.pending,
+                assigned = bucket.pending - bucket.unassigned.len(),
+                max_pending = capacity,
+                oldest_unassigned_seconds = bucket.unassigned.first().map_or(0, |(t, _)| at.saturating_sub(*t)),
+                "gas queue pressure threshold reached"
+            );
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Registration {
     ready: bool,
     // Only unfinished admissions/manifests are indexed. History stays on disk.
-    pending: BTreeMap<String, Receipt>,
-    batches: BTreeMap<String, Receipt>,
+    pending: PendingQueue,
+    batches: BTreeSet<String>,
+    last_batch: Option<String>,
+    last_legacy: Option<String>,
+    prefer_existing: bool,
+    last_maintenance_at: Option<u64>,
     legacy: BTreeSet<String>,
-    refresh: BTreeSet<(String, String)>,
+    refresh: BTreeSet<BucketKey>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BatchTick {
+    Idle,
+    Drain,
+    Retry,
+}
+
+fn next_key(keys: &BTreeSet<String>, previous: Option<&str>) -> Option<String> {
+    previous
+        .and_then(|id| keys.range::<str, _>((Excluded(id), Unbounded)).next())
+        .or_else(|| keys.first())
+        .cloned()
 }
 
 fn now() -> u64 {
@@ -24,70 +331,94 @@ impl CashuWallet {
     /// One local reconstruction before serving; also used after a failed KV write.
     async fn rebuild_registration(&self, state: &mut Registration) -> anyhow::Result<()> {
         state.ready = false;
-        state.pending.clear();
-        state.batches.clear();
-        state.legacy.clear();
-        let mut receipts = Vec::new();
+        let mut pending = PendingQueue {
+            schedule: state.pending.schedule,
+            overload_sequence: state.pending.overload_sequence,
+            ..PendingQueue::default()
+        };
+        let mut manifests = Vec::new();
+        let mut assignments = BTreeSet::new();
+        let mut legacy = BTreeSet::new();
         for event in self.db.kv_list(NS, &self.scope).await? {
             let r = self
                 .load(&event)
                 .await?
                 .ok_or_else(|| anyhow!("missing receipt"))?;
-            if r.members.is_none() {
-                // Receipt-first ordering recovers a crash before any/all claims.
-                self.claim_original(&r).await?;
-            }
-            receipts.push(r);
-        }
-        // The manifest is authoritative if assignment stopped halfway through.
-        let unfinished: BTreeSet<_> = receipts
-            .iter()
-            .filter(|r| r.members.is_none() && !r.paid && r.failure.is_none())
-            .map(|r| r.event.clone())
-            .collect();
-        let mut ownership = BTreeMap::new();
-        for r in &receipts {
-            if let Some(members) = &r.members {
-                self.validate_batch(r).await?;
-                for member in members {
-                    ensure!(
-                        ownership.insert(member.clone(), r.event.clone()).is_none(),
-                        "event in multiple batches"
-                    );
-                }
-                if members.iter().any(|id| unfinished.contains(id)) {
-                    state.batches.insert(r.event.clone(), r.clone());
-                }
-            }
-        }
-        for mut r in receipts {
             if r.members.is_some() {
+                manifests.push(event);
                 continue;
             }
-            if let Some(batch) = ownership.get(&r.event) {
-                ensure!(
-                    r.batch_id.as_ref().is_none_or(|b| b == batch),
-                    "conflicting batch assignment"
-                );
-                if r.batch_id.is_none() {
-                    r.batch_id = Some(batch.clone());
-                    self.save(&r).await?;
-                }
-            } else {
-                ensure!(r.batch_id.is_none(), "missing batch manifest");
-            }
+            // Receipt-first ordering recovers a crash before any/all claims.
+            self.claim_original(&r).await?;
             if r.queued_at.is_some() && !r.paid && r.failure.is_none() {
-                state.pending.insert(r.event.clone(), r);
+                pending.insert(&r);
             } else if r.queued_at.is_none() && !r.paid {
-                state.legacy.insert(r.event.clone());
+                legacy.insert(event.clone());
+            }
+            if r.batch_id.is_some() {
+                assignments.insert(event);
             }
         }
+        // The manifest is authoritative if assignment stopped halfway through.
+        let mut ownership = BTreeSet::new();
+        let mut repairs = Vec::new();
+        let mut batches = BTreeSet::new();
+        for id in manifests {
+            let r = self
+                .load(&id)
+                .await?
+                .ok_or_else(|| anyhow!("missing batch"))?;
+            self.validate_batch(&r).await?;
+            let members = r.members.as_ref().unwrap();
+            for member in members {
+                ensure!(
+                    ownership.insert(member.clone()),
+                    "event in multiple batches"
+                );
+                if !assignments.remove(member) {
+                    repairs.push((member.clone(), id.clone()));
+                }
+            }
+            if members.iter().any(|id| pending.receipts.contains_key(id)) {
+                batches.insert(id);
+            }
+        }
+        ensure!(assignments.is_empty(), "missing batch manifest");
+        drop(ownership);
+        for (member, batch) in repairs {
+            let mut r = self
+                .load(&member)
+                .await?
+                .ok_or_else(|| anyhow!("missing member"))?;
+            r.batch_id = Some(batch);
+            self.save(&r).await?;
+            if pending.receipts.contains_key(&member) {
+                pending.assign(&member);
+                pending.reschedule(&bucket_key(&r.mint, &r.unit), true);
+            }
+        }
+        if let Some(schedule) = pending.schedule {
+            for (key, bucket) in &mut pending.buckets {
+                let (_, previous_epoch) = state.pending.pressure(key, schedule.capacity);
+                if bucket.overload_epoch != 0 && previous_epoch != 0 {
+                    bucket.overload_epoch = previous_epoch;
+                }
+            }
+            for key in pending.buckets.keys() {
+                let (previous, _) = state.pending.pressure(key, schedule.capacity);
+                pending.report_pressure(key, previous, now());
+            }
+        }
+        state.pending = pending;
+        state.batches = batches;
+        state.legacy = legacy;
         state.ready = true;
         Ok(())
     }
 
     pub async fn initialize_batch(&self, config: &BatchConfig) -> anyhow::Result<()> {
         let mut state = self.registration.lock().await;
+        state.pending.configure(config);
         self.rebuild_registration(&mut state).await?;
         ensure!(
             config.enabled || (state.pending.is_empty() && state.batches.is_empty()),
@@ -120,11 +451,17 @@ impl CashuWallet {
             .proofs(&keysets)
             .map_err(|_| anyhow!("unknown proof keyset; retry after refresh"))?;
         for proof in &proofs {
+            let mut matching = keysets
+                .iter()
+                .filter(|key| key.id == proof.keyset_id)
+                .peekable();
             ensure!(
-                keysets
-                    .iter()
-                    .any(|k| k.id == proof.keyset_id && k.unit == parsed.unit),
-                "proof keyset unit mismatch"
+                matching.peek().is_some(),
+                "unknown proof keyset; retry after refresh"
+            );
+            ensure!(
+                matching.any(|key| key.unit == parsed.unit),
+                InvalidTicket("proof keyset unit mismatch")
             );
         }
         Ok(proofs)
@@ -183,16 +520,31 @@ impl CashuWallet {
         Ok(r)
     }
 
-    pub async fn enqueue(
+    #[cfg(test)]
+    async fn enqueue(
         &self,
         event: String,
         parsed: ParsedToken,
         price: u64,
         config: &BatchConfig,
     ) -> anyhow::Result<()> {
-        self.enqueue_at(event, parsed, price, config, now()).await
+        self.enqueue_with_admission(event, parsed, price, config, |_, _| Ok(()))
+            .await
     }
 
+    pub async fn enqueue_with_admission(
+        &self,
+        event: String,
+        parsed: ParsedToken,
+        price: u64,
+        config: &BatchConfig,
+        admission: impl FnOnce(QueuePressure, u64) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        self.enqueue_checked(event, parsed, price, config, now(), admission)
+            .await
+    }
+
+    #[cfg(test)]
     async fn enqueue_at(
         &self,
         event: String,
@@ -201,13 +553,27 @@ impl CashuWallet {
         config: &BatchConfig,
         accepted_at: u64,
     ) -> anyhow::Result<()> {
+        self.enqueue_checked(event, parsed, price, config, accepted_at, |_, _| Ok(()))
+            .await
+    }
+
+    async fn enqueue_checked(
+        &self,
+        event: String,
+        parsed: ParsedToken,
+        price: u64,
+        config: &BatchConfig,
+        accepted_at: u64,
+        admission: impl FnOnce(QueuePressure, u64) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         ensure!(config.enabled, "batching is disabled");
         // Real gas IDs are full 32-byte hex; synthetic receipts cannot collide.
         ensure!(
             event.len() == 64 && event.bytes().all(|b| b.is_ascii_hexdigit()),
-            "invalid gas event ID"
+            InvalidTicket("invalid gas event ID")
         );
         let mut state = self.registration.lock().await;
+        state.pending.configure(config);
         if !state.ready {
             self.rebuild_registration(&mut state).await?;
         }
@@ -215,21 +581,16 @@ impl CashuWallet {
             ensure!(r.paid || r.queued_at.is_some(), "legacy payment unresolved");
             return Ok(());
         }
-        let bucket = (parsed.mint.to_string(), parsed.unit.to_string());
-        ensure!(
-            state
-                .pending
-                .values()
-                .filter(|r| (r.mint.to_string(), r.unit.to_string()) == bucket)
-                .count()
-                < config.max_pending,
-            "pending payment queue is full"
-        );
+        let bucket = bucket_key(&parsed.mint, &parsed.unit);
+        let (pressure, overload_epoch) = state.pending.pressure(&bucket, config.max_pending);
+        ensure!(pressure != QueuePressure::Full, QueueFull);
         let proofs = match self.cached_proofs(&parsed).await {
             Ok(proofs) => proofs,
             Err(error) => {
-                state.refresh.insert(bucket);
-                self.batch_wake.notify_one();
+                if !error.is::<InvalidTicket>() && self.wallets.contains_key(&bucket) {
+                    state.refresh.insert(bucket);
+                    self.batch_wake.notify_one();
+                }
                 return Err(error);
             }
         };
@@ -239,7 +600,7 @@ impl CashuWallet {
                 .amount
                 .checked_sub(fee)
                 .is_some_and(|net| net >= price),
-            "net payment amount is insufficient"
+            InvalidTicket("net payment amount is insufficient")
         );
         let mut r = self.original_receipt(
             event,
@@ -253,24 +614,31 @@ impl CashuWallet {
             r.original.as_ref().unwrap().token.len() <= self.input_limits.max_token_bytes
                 && r.input_ys.len() <= self.input_limits.max_proofs
                 && r.amount <= self.input_limits.max_amount,
-            "canonical admission exceeds input limits"
+            InvalidTicket("canonical admission exceeds input limits")
         );
         for y in &r.input_ys {
             let key = hash(&[r.mint.to_string().as_bytes(), y.as_bytes()]);
             ensure!(
                 self.db.kv_read(NS, "proof-claims", &key).await?.is_none(),
-                "proof already claimed"
+                InvalidTicket("proof already claimed")
             );
         }
+        admission(pressure, overload_epoch)?;
         r.queued_at = Some(accepted_at);
         // A failed write may have committed: force reconstruction before any
         // later registration, including if this future is cancelled mid-write.
         state.ready = false;
         self.save(&r).await?;
         self.claim_original(&r).await?;
-        state.pending.insert(r.event.clone(), r);
+        let was_runnable = state.pending.bucket_runnable(&bucket);
+        state.pending.insert(&r);
         state.ready = true;
-        self.batch_wake.notify_one();
+        state
+            .pending
+            .report_pressure(&bucket, pressure, accepted_at);
+        if !was_runnable && state.pending.bucket_runnable(&bucket) {
+            self.batch_wake.notify_one();
+        }
         debug!(
             accepted = 1,
             pending = state.pending.len(),
@@ -359,17 +727,23 @@ impl CashuWallet {
         state: &mut Registration,
         members: Vec<String>,
     ) -> anyhow::Result<String> {
-        let first = state
-            .pending
-            .get(&members[0])
-            .ok_or_else(|| anyhow!("missing admission"))?;
+        let mut receipts = Vec::with_capacity(members.len());
+        for id in &members {
+            let receipt = self
+                .load(id)
+                .await?
+                .ok_or_else(|| anyhow!("missing admission"))?;
+            ensure!(receipt.batch_id.is_none(), "admission already assigned");
+            receipts.push(receipt);
+        }
+        let first = &receipts[0];
         let mint = first.mint.clone();
         let unit = first.unit.clone();
+        let key = bucket_key(&mint, &unit);
         let mut proofs = Vec::new();
         let mut amount = 0u64;
         let mut price = 0u64;
-        for id in &members {
-            let r = &state.pending[id];
+        for r in &receipts {
             proofs.extend(self.original_proofs(r).await?);
             amount = amount
                 .checked_add(r.amount)
@@ -399,17 +773,17 @@ impl CashuWallet {
             ])
         );
         let mut batch = self.original_receipt(id.clone(), mint, unit, proofs, amount, price)?;
-        batch.members = Some(members.clone());
+        batch.members = Some(members);
         state.ready = false;
         // Manifest first; reconstruction finishes assignments before any swap.
         self.save(&batch).await?;
-        for member in members {
-            let r = state.pending.get_mut(&member).unwrap();
+        for mut r in receipts {
             r.batch_id = Some(id.clone());
-            self.save(r).await?;
+            self.save(&r).await?;
+            state.pending.assign(&r.event);
         }
-        self.validate_batch(&batch).await?;
-        state.batches.insert(id.clone(), batch);
+        state.pending.reschedule(&key, true);
+        state.batches.insert(id.clone());
         state.ready = true;
         Ok(id)
     }
@@ -424,24 +798,20 @@ impl CashuWallet {
 
     /// Only CDK's durable Failed + compensated operation authorizes fallback.
     /// A network error, spent response, or missing saga by itself never does.
-    async fn definitively_failed(&self, r: &Receipt) -> anyhow::Result<bool> {
+    pub(super) async fn definitively_failed(&self, r: &Receipt) -> anyhow::Result<bool> {
         if r.paid || r.recovery_outputs.is_some() {
             return Ok(false);
         }
-        let txs = self
-            .db
-            .list_transactions(
-                Some(r.mint.clone()),
-                Some(TransactionDirection::Incoming),
-                Some(r.unit.clone()),
-            )
-            .await?;
+        let txs = self.related_transactions(r).await?;
         let matching: Vec<_> = txs
             .iter()
             .filter(|t| {
                 let mut ys: Vec<_> = t.ys.iter().map(ToString::to_string).collect();
                 ys.sort();
-                ys == r.input_ys && !self.resolved_parent_transaction(r, t)
+                t.direction == TransactionDirection::Incoming
+                    && t.unit == r.unit
+                    && ys == r.input_ys
+                    && !self.resolved_parent_transaction(r, t)
             })
             .collect();
         if matching.len() != 1 || matching[0].status != TransactionStatus::Failed {
@@ -453,6 +823,7 @@ impl CashuWallet {
         {
             return Ok(false);
         }
+        self.validate_transaction_binding(r, tx)?;
         let Some(op) = tx.saga_id else {
             return Ok(false);
         };
@@ -485,14 +856,12 @@ impl CashuWallet {
         {
             return Ok(false);
         }
-        let txs = self
-            .db
-            .list_transactions(Some(r.mint.clone()), None, None)
-            .await?;
-        if txs.iter().any(|t| {
-            t.ys.iter().any(|y| r.input_ys.contains(&y.to_string()))
-                && !self.resolved_parent_transaction(r, t)
-        }) {
+        if self
+            .related_transactions(r)
+            .await?
+            .iter()
+            .any(|t| !self.resolved_parent_transaction(r, t))
+        {
             return Ok(false);
         }
         let ys = r
@@ -507,7 +876,7 @@ impl CashuWallet {
         &self,
         state: &mut Registration,
         batch: &Receipt,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<usize> {
         ensure!(batch.paid, "batch not collected");
         state.ready = false;
         // Batch.paid is durable BEFORE members. Partial finalization is resumed.
@@ -523,20 +892,7 @@ impl CashuWallet {
         }
         state.batches.remove(&batch.event);
         state.ready = true;
-        let amount = self
-            .matching_transaction(batch)
-            .await?
-            .map(|tx| u64::from(tx.amount))
-            .unwrap_or(0);
-        info!(
-            amount,
-            mint=%batch.mint,
-            unit=%batch.unit,
-            collected = batch.members.as_ref().unwrap().len(),
-            pending = state.pending.len(),
-            "gas batch collected"
-        );
-        Ok(())
+        Ok(state.pending.len())
     }
 
     async fn settle_batch(&self, id: &str) -> anyhow::Result<()> {
@@ -565,8 +921,24 @@ impl CashuWallet {
             }
         }
         if batch.paid {
-            let mut state = self.registration.lock().await;
-            self.finalize_batch(&mut state, &batch).await?;
+            let pending = {
+                let mut state = self.registration.lock().await;
+                self.finalize_batch(&mut state, &batch).await?
+            };
+            let amount = self
+                .matching_transaction(&batch)
+                .await?
+                .map(|tx| u64::from(tx.amount))
+                .unwrap_or(0);
+            let mint_bucket = hash(&[batch.mint.to_string().as_bytes()]);
+            info!(
+                amount,
+                mint_bucket = %&mint_bucket[..12],
+                unit = %batch.unit,
+                collected = batch.members.as_ref().unwrap().len(),
+                pending,
+                "gas batch collected"
+            );
             return Ok(());
         }
         // The resolved failed parent remains immutable. Each child still uses
@@ -611,7 +983,8 @@ impl CashuWallet {
                         .await?
                         .map(|tx| u64::from(tx.amount))
                         .unwrap_or(0);
-                    info!(collected = 1, amount, mint=%r.mint, unit=%r.unit, pending, "gas original member collected");
+                    let mint_bucket = hash(&[r.mint.to_string().as_bytes()]);
+                    info!(collected = 1, amount, mint_bucket = %&mint_bucket[..12], unit = %r.unit, pending, "gas original member collected");
                 }
             }
         }
@@ -621,131 +994,213 @@ impl CashuWallet {
             .as_ref()
             .unwrap()
             .iter()
-            .all(|id| !state.pending.contains_key(id))
+            .all(|id| !state.pending.receipts.contains_key(id))
         {
             state.batches.remove(&batch.event);
         }
         Ok(())
     }
 
-    /// One pass is also the deterministic clock injection used in tests.
-    async fn batch_tick(&self, config: &BatchConfig, at: u64) -> anyhow::Result<()> {
-        let (refresh, legacy, mut batches) = {
+    fn select_members(
+        &self,
+        pending: &PendingQueue,
+        bucket: &BucketKey,
+        size: usize,
+    ) -> anyhow::Result<Vec<String>> {
+        let mut members = Vec::new();
+        let mut proof_count = 0usize;
+        let mut amount = 0u64;
+        let mut bytes = 0usize;
+        for (_, id) in pending.buckets[bucket].unassigned.iter().take(size) {
+            let member = &pending.receipts[id];
+            let next_proofs = proof_count
+                .checked_add(member.proof_count)
+                .ok_or_else(|| anyhow!("proof count overflow"))?;
+            let next_amount = amount
+                .checked_add(member.amount)
+                .ok_or_else(|| anyhow!("amount overflow"))?;
+            let next_bytes = bytes
+                .checked_add(member.token_bytes)
+                .ok_or_else(|| anyhow!("token bytes overflow"))?;
+            if next_proofs > self.input_limits.max_proofs
+                || next_amount > self.input_limits.max_amount
+                || next_bytes > self.input_limits.max_token_bytes
+            {
+                break;
+            }
+            members.push(id.clone());
+            proof_count = next_proofs;
+            amount = next_amount;
+            bytes = next_bytes;
+        }
+        ensure!(
+            !members.is_empty(),
+            "admission exceeds aggregate input limits"
+        );
+        Ok(members)
+    }
+
+    /// A proof claim locates a saga's original receipt (or the child of its
+    /// manifest) directly. Still verify the whole proof set before selecting it.
+    async fn incomplete_batch_owner(
+        &self,
+        saga: &cdk_common::wallet::WalletSaga,
+    ) -> anyhow::Result<Option<(String, bool)>> {
+        let OperationData::Receive(data) = &saga.data else {
+            return Ok(None);
+        };
+        let Some(token) = &data.token else {
+            return Ok(None);
+        };
+        let keys = self
+            .db
+            .get_mint_keysets(saga.mint_url.clone())
+            .await?
+            .unwrap_or_default();
+        let ys = canonical_ys(&Token::from_str(token)?.proofs(&keys)?)?;
+        let Some(first) = ys.first() else {
+            return Ok(None);
+        };
+        let claim = hash(&[saga.mint_url.to_string().as_bytes(), first.as_bytes()]);
+        let Some(owner) = self.db.kv_read(NS, "proof-claims", &claim).await? else {
+            return Ok(None);
+        };
+        let Some(receipt) = self.load(std::str::from_utf8(&owner)?).await? else {
+            return Ok(None);
+        };
+        if let Some(parent) = receipt.batch_id {
+            let batch = self
+                .load(&parent)
+                .await?
+                .ok_or_else(|| anyhow!("missing batch"))?;
+            if saga.mint_url == batch.mint
+                && saga.unit == batch.unit
+                && ys.iter().all(|y| batch.input_ys.binary_search(y).is_ok())
+            {
+                return Ok(Some((parent, true)));
+            }
+        } else if receipt.queued_at.is_none()
+            && saga.mint_url == receipt.mint
+            && saga.unit == receipt.unit
+            && ys == receipt.input_ys
+        {
+            return Ok(Some((receipt.event, false)));
+        }
+        Ok(None)
+    }
+
+    /// One pass materializes at most one new manifest and does all mint work
+    /// outside the admission lock. A successful pass can request another turn.
+    async fn batch_tick(&self, config: &BatchConfig, at: u64) -> anyhow::Result<BatchTick> {
+        let _gate = self.gate.lock().await;
+        let (refresh, legacy) = {
+            let mut state = self.registration.lock().await;
+            state.pending.configure(config);
+            if !state.ready {
+                self.rebuild_registration(&mut state).await?;
+            }
+            if state.last_maintenance_at == Some(at) {
+                (BTreeSet::new(), None)
+            } else {
+                state.last_maintenance_at = Some(at);
+                let legacy = next_key(&state.legacy, state.last_legacy.as_deref());
+                state.last_legacy = legacy.clone();
+                (std::mem::take(&mut state.refresh), legacy)
+            }
+        };
+        for bucket in refresh {
+            if let Some(wallet) = self.wallets.get(&bucket) {
+                if wallet.keysets(KeysetLoadPolicy::Refresh).await.is_err() {
+                    self.registration.lock().await.refresh.insert(bucket);
+                }
+            }
+        }
+
+        let sagas = self.db.get_incomplete_sagas().await?;
+        if sagas.is_empty() {
+            if let Some(id) = legacy {
+                if self.reconcile(&id).await.unwrap_or(false) {
+                    self.registration.lock().await.legacy.remove(&id);
+                }
+                if !self.db.get_incomplete_sagas().await?.is_empty() {
+                    return Ok(BatchTick::Retry);
+                }
+            }
+        }
+        // Prior uncertain operation first, including a fallback child. Do not
+        // add new manifests or attempt unrelated swaps while a saga is pending.
+        let (id, created) = if sagas.is_empty() {
             let mut state = self.registration.lock().await;
             if !state.ready {
                 self.rebuild_registration(&mut state).await?;
             }
-            let mut buckets: BTreeMap<(String, String), Vec<(u64, String)>> = BTreeMap::new();
-            for r in state.pending.values().filter(|r| r.batch_id.is_none()) {
-                buckets
-                    .entry((r.mint.to_string(), r.unit.to_string()))
-                    .or_default()
-                    .push((r.queued_at.unwrap(), r.event.clone()));
+            if (state.prefer_existing || !state.pending.has_runnable(at, config.max_wait_seconds))
+                && !state.batches.is_empty()
+            {
+                let id = next_key(&state.batches, state.last_batch.as_deref()).unwrap();
+                state.last_batch = Some(id.clone());
+                state.prefer_existing = false;
+                (id, false)
+            } else {
+                let Some(bucket) = state.pending.next_bucket(at, config.max_wait_seconds) else {
+                    return Ok(BatchTick::Idle);
+                };
+                let members = self.select_members(&state.pending, &bucket, config.size)?;
+                let id = self.make_batch(&mut state, members).await?;
+                state.prefer_existing = true;
+                (id, true)
             }
-            for members in buckets.values_mut() {
-                members.sort();
-                while !members.is_empty()
-                    && (members.len() >= config.size
-                        || at.saturating_sub(members[0].0) >= config.max_wait_seconds)
-                {
-                    let mut count = 0usize;
-                    let mut proof_count = 0usize;
-                    let mut amount = 0u64;
-                    let mut bytes = 0usize;
-                    for (_, id) in members.iter().take(config.size) {
-                        let r = &state.pending[id];
-                        let next_proofs = proof_count
-                            .checked_add(r.input_ys.len())
-                            .ok_or_else(|| anyhow!("proof count overflow"))?;
-                        let next_amount = amount
-                            .checked_add(r.amount)
-                            .ok_or_else(|| anyhow!("amount overflow"))?;
-                        let next_bytes = bytes
-                            .checked_add(
-                                r.original
-                                    .as_ref()
-                                    .ok_or_else(|| anyhow!("missing original"))?
-                                    .token
-                                    .len(),
-                            )
-                            .ok_or_else(|| anyhow!("token bytes overflow"))?;
-                        if next_proofs > self.input_limits.max_proofs
-                            || next_amount > self.input_limits.max_amount
-                            || next_bytes > self.input_limits.max_token_bytes
+        } else {
+            let mut active = None;
+            for saga in &sagas {
+                let Some((id, is_batch)) = self.incomplete_batch_owner(saga).await? else {
+                    continue;
+                };
+                if is_batch {
+                    if self.registration.lock().await.batches.contains(&id) {
+                        active = Some(id);
+                        break;
+                    }
+                } else if self.reconcile(&id).await.unwrap_or(false) {
+                    let mut state = self.registration.lock().await;
+                    state.legacy.remove(&id);
+                    return Ok(
+                        if state.pending.has_runnable(at, config.max_wait_seconds)
+                            || !state.batches.is_empty()
                         {
-                            break;
-                        }
-                        count += 1;
-                        proof_count = next_proofs;
-                        amount = next_amount;
-                        bytes = next_bytes;
-                    }
-                    ensure!(count > 0, "admission exceeds aggregate input limits");
-                    let selected: Vec<_> = members.drain(..count).map(|(_, id)| id).collect();
-                    self.make_batch(&mut state, selected).await?;
+                            BatchTick::Drain
+                        } else {
+                            BatchTick::Idle
+                        },
+                    );
+                } else {
+                    return Ok(BatchTick::Retry);
                 }
             }
-            (
-                std::mem::take(&mut state.refresh),
-                state.legacy.clone(),
-                state.batches.keys().cloned().collect::<Vec<_>>(),
-            )
+            let Some(id) = active else {
+                return Ok(BatchTick::Retry);
+            };
+            (id, false)
         };
-        // Metadata refresh and all CDK work run outside local admission lock.
-        let _gate = self.gate.lock().await;
-        for key in refresh {
-            if let Some(wallet) = self.wallets.get(&key) {
-                if wallet.keysets(KeysetLoadPolicy::Refresh).await.is_err() {
-                    self.registration.lock().await.refresh.insert(key);
-                }
-            }
+
+        if self.settle_batch(&id).await.is_err() {
+            warn!("gas batch collection unresolved");
         }
-        for id in legacy {
-            if self.reconcile(&id).await.unwrap_or(false) {
-                self.registration.lock().await.legacy.remove(&id);
-            }
+        if !self.db.get_incomplete_sagas().await?.is_empty() {
+            return Ok(BatchTick::Retry);
         }
-        // Prior uncertain operation first, including a fallback child. An
-        // unrelated batch's unstarted guard still refuses any incomplete saga.
-        let sagas = self.db.get_incomplete_sagas().await?;
-        if !sagas.is_empty() {
-            let mut ranked = Vec::new();
-            for id in batches {
-                let batch = self
-                    .load(&id)
-                    .await?
-                    .ok_or_else(|| anyhow!("missing batch"))?;
-                let mut active = false;
-                for saga in &sagas {
-                    if saga.mint_url != batch.mint || saga.unit != batch.unit {
-                        continue;
-                    }
-                    if let OperationData::Receive(data) = &saga.data {
-                        if let Some(token) = &data.token {
-                            let keys = self
-                                .db
-                                .get_mint_keysets(batch.mint.clone())
-                                .await?
-                                .unwrap_or_default();
-                            let ys = canonical_ys(&Token::from_str(token)?.proofs(&keys)?)?;
-                            active |= ys.iter().all(|y| batch.input_ys.contains(y));
-                        }
-                    }
-                }
-                ranked.push((!active, id));
-            }
-            ranked.sort();
-            batches = ranked.into_iter().map(|(_, id)| id).collect();
-        }
-        for id in batches {
-            if self.settle_batch(&id).await.is_err() {
-                warn!("gas batch collection unresolved");
-            }
-            if !self.db.get_incomplete_sagas().await?.is_empty() {
-                break;
-            }
-        }
-        Ok(())
+        let state = self.registration.lock().await;
+        let collected = !state.batches.contains(&id);
+        let runnable = state.pending.has_runnable(at, config.max_wait_seconds);
+        // Let another bucket run after an unresolved old manifest. A newly
+        // unresolved manifest or a lone old manifest waits for the normal tick.
+        Ok(if !state.ready || (!collected && (created || !runnable)) {
+            BatchTick::Retry
+        } else if runnable || !state.batches.is_empty() {
+            BatchTick::Drain
+        } else {
+            BatchTick::Idle
+        })
     }
 
     pub fn start_batch_worker(
@@ -766,16 +1221,26 @@ impl CashuWallet {
                 let Some(this) = weak.upgrade() else {
                     break;
                 };
-                if this.batch_tick(&config, now()).await.is_err() {
-                    warn!("gas batch scheduler requires retry");
-                }
-                tokio::select! {
-                    _ = this.batch_wake.notified() => {},
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {},
-                }
+                let tick = match this.batch_tick(&config, now()).await {
+                    Ok(tick) => tick,
+                    Err(_) => {
+                        warn!("gas batch scheduler requires retry");
+                        BatchTick::Retry
+                    }
+                };
                 // Only one worker; no detached RPC retry tasks.
                 if Arc::strong_count(&this) == 1 {
                     break;
+                }
+                match tick {
+                    BatchTick::Drain => tokio::task::yield_now().await,
+                    BatchTick::Retry => tokio::time::sleep(Duration::from_secs(1)).await,
+                    BatchTick::Idle => {
+                        tokio::select! {
+                            _ = this.batch_wake.notified() => {},
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+                        }
+                    }
                 }
             }
         })

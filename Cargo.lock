@@ -1929,6 +1929,7 @@ dependencies = [
  "http 0.2.12",
  "parking_lot",
  "prost",
+ "rusqlite",
  "rust-s3",
  "serde",
  "serde_json",

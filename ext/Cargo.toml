@@ -23,6 +23,7 @@ cdk = { version = "=0.18.0", default-features = false, features = ["wallet"] }
 cdk-common = { version = "=0.18.0", default-features = false, features = ["wallet"] }
 cdk-sqlite = { version = "=0.18.0", default-features = false, features = ["wallet"] }
 cdk-http-client = { version = "=0.18.0", default-features = false }
+rusqlite = "0.31"
 bip39 = "2.2"
 sha2 = "0.10"
 hmac = "0.12"

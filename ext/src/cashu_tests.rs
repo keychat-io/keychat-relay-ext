@@ -176,16 +176,23 @@ async fn checkstate(
         ),
     )
 }
-pub(crate) async fn fixture(
-    unit: CurrencyUnit,
-    fee: u64,
-) -> (
+type WalletFixture = (
     Arc<CashuWallet>,
     Arc<TestMint>,
     MintUrl,
     tempfile::TempDir,
     tokio::task::JoinHandle<()>,
-) {
+);
+
+pub(crate) async fn fixture(unit: CurrencyUnit, fee: u64) -> WalletFixture {
+    fixture_with_rate_limit(unit, fee, None).await
+}
+
+pub(crate) async fn fixture_with_rate_limit(
+    unit: CurrencyUnit,
+    fee: u64,
+    rate_limit: Option<cdk::wallet::RateLimitConfig>,
+) -> WalletFixture {
     let mint = TestMint::new(unit.clone(), fee);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url: MintUrl = format!("http://{}", listener.local_addr().unwrap())
@@ -211,18 +218,21 @@ pub(crate) async fn fixture(
             .unwrap(),
     );
     let seed = Zeroizing::new([42; 64]); // isolated, never provisioned to a live service
-    let w = WalletBuilder::new()
+    let builder = WalletBuilder::new()
         .mint_url(url.clone())
         .unit(unit.clone())
         .seed(*seed)
-        .localstore(db.clone())
-        .without_rate_limiting()
-        .build()
-        .unwrap();
+        .localstore(db.clone());
+    let builder = match rate_limit {
+        Some(rate_limit) => builder.with_rate_limiting_config(rate_limit),
+        None => builder.without_rate_limiting(),
+    };
+    let w = builder.build().unwrap();
     let mut wallets = BTreeMap::new();
     wallets.insert((url.to_string(), unit.to_string()), w);
     let service = Arc::new(CashuWallet {
         db,
+        history: Some(history::TransactionHistory::open(path).await.unwrap()),
         wallets,
         gate: Mutex::new(()),
         workers: Arc::new(Semaphore::new(MAX_PAYMENT_WORKERS)),
@@ -237,6 +247,212 @@ pub(crate) async fn fixture(
 }
 fn parse(s: &str) -> ParsedToken {
     parse_token(s, &InputLimits::default()).unwrap()
+}
+
+fn history_transaction(
+    mint: &MintUrl,
+    ys: Vec<PublicKey>,
+    status: TransactionStatus,
+) -> Transaction {
+    Transaction {
+        mint_url: mint.clone(),
+        direction: TransactionDirection::Incoming,
+        amount: 1.into(),
+        fee: 0.into(),
+        unit: CurrencyUnit::Sat,
+        ys,
+        timestamp: 1,
+        memo: None,
+        metadata: HashMap::new(),
+        quote_id: None,
+        payment_request: None,
+        payment_proof: None,
+        payment_method: None,
+        saga_id: Some(uuid::Uuid::new_v4()),
+        status,
+    }
+}
+
+#[tokio::test]
+async fn transaction_history_backfills_and_follows_cdk_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.sqlite");
+    let mint = "https://mint.invalid".parse().unwrap();
+    let db = cdk_sqlite::WalletSqliteDatabase::new(path.clone())
+        .await
+        .unwrap();
+    let y = SecretKey::generate().public_key();
+    let other_y = SecretKey::generate().public_key();
+    // Legacy transactions may have proof-derived IDs instead of saga IDs.
+    let mut old = history_transaction(&mint, vec![y], TransactionStatus::Completed);
+    old.saga_id = None;
+    db.add_transaction(old.clone()).await.unwrap();
+
+    let history = history::TransactionHistory::open(path.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        history.by_proofs(vec![y.to_bytes()]).await.unwrap(),
+        [old.id()].into()
+    );
+
+    let mut fresh = history_transaction(&mint, vec![y, other_y], TransactionStatus::Pending);
+    db.add_transaction(fresh.clone()).await.unwrap();
+    fresh.status = TransactionStatus::Failed;
+    db.add_transaction(fresh.clone()).await.unwrap();
+    assert_eq!(
+        history
+            .by_proofs(vec![y.to_bytes(), other_y.to_bytes()])
+            .await
+            .unwrap(),
+        [old.id(), fresh.id()].into()
+    );
+    assert!(history
+        .has_saga_transaction(&mint, fresh.saga_id.unwrap().to_string())
+        .await
+        .unwrap());
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    assert!(conn
+        .execute(
+            "UPDATE transactions SET ys = x'00' WHERE id = ?1",
+            [fresh.id().as_slice()]
+        )
+        .is_err());
+    assert_eq!(
+        db.get_transaction(fresh.id()).await.unwrap().unwrap().ys,
+        fresh.ys
+    );
+    assert_eq!(
+        history.by_proofs(vec![other_y.to_bytes()]).await.unwrap(),
+        [fresh.id()].into()
+    );
+    conn.execute(
+        "UPDATE transactions SET ys = ?1 WHERE id = ?2",
+        [&y.to_bytes()[..], fresh.id().as_slice()],
+    )
+    .unwrap();
+    assert!(history
+        .by_proofs(vec![other_y.to_bytes()])
+        .await
+        .unwrap()
+        .is_empty());
+
+    db.remove_transaction(fresh.id()).await.unwrap();
+    drop(history);
+    let restarted = history::TransactionHistory::open(path.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        restarted.by_proofs(vec![y.to_bytes()]).await.unwrap(),
+        [old.id()].into()
+    );
+    drop(restarted);
+    conn.execute_batch("DROP TRIGGER keychat_transaction_proofs_insert_v1")
+        .unwrap();
+    assert!(history::TransactionHistory::open(path).await.is_err());
+}
+
+#[tokio::test]
+async fn new_receive_uses_point_lookups_with_large_unrelated_history() {
+    let (mut w, m, url, _dir, server) = fixture(CurrencyUnit::Sat, 0).await;
+    w.wallet(&url, &CurrencyUnit::Sat)
+        .unwrap()
+        .keysets(KeysetLoadPolicy::Refresh)
+        .await
+        .unwrap();
+    for _ in 0..2048 {
+        let historical = history_transaction(
+            &url,
+            vec![SecretKey::generate().public_key()],
+            TransactionStatus::Completed,
+        );
+        w.db.add_transaction(historical).await.unwrap();
+    }
+    let mut r = w
+        .original_receipt(
+            "event".into(),
+            url.clone(),
+            CurrencyUnit::Sat,
+            vec![m.proof(1)],
+            1,
+            1,
+        )
+        .unwrap();
+    w.save(&r).await.unwrap();
+    let observed = inject_database(&mut w, &url, CurrencyUnit::Sat, fault_db::CrashPoint::Never);
+    assert!(w.reconcile(&r.event).await.unwrap());
+    assert_eq!(observed.transaction_lists.load(Ordering::Relaxed), 0);
+    let gets = observed.transaction_gets.load(Ordering::Relaxed);
+    assert!((1..=3).contains(&gets));
+    r = w.load(&r.event).await.unwrap().unwrap();
+    assert!(r.paid);
+    assert!(w.matching_transaction(&r).await.unwrap().is_some());
+    assert_eq!(observed.transaction_gets.load(Ordering::Relaxed), gets + 1);
+    assert_eq!(observed.transaction_lists.load(Ordering::Relaxed), 0);
+    assert_eq!(m.requests.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn indexed_partial_ambiguous_and_wrongly_bound_transactions_fail_closed() {
+    let (w, m, url, dir, server) = fixture(CurrencyUnit::Sat, 0).await;
+    w.wallet(&url, &CurrencyUnit::Sat)
+        .unwrap()
+        .keysets(KeysetLoadPolicy::Refresh)
+        .await
+        .unwrap();
+    for (event, proof_count) in [("partial", 2), ("ambiguous", 1), ("wrong-binding", 1)] {
+        let proofs: Proofs = (0..proof_count).map(|_| m.proof(1)).collect();
+        let mut tx = history_transaction(
+            &url,
+            vec![proofs[0].y().unwrap()],
+            TransactionStatus::Completed,
+        );
+        if event == "wrong-binding" {
+            tx.metadata
+                .insert("keychat_event".into(), "elsewhere".into());
+        }
+        if event == "partial" {
+            // Even Failed, outgoing and mismatched-unit overlap bars a new swap.
+            tx.status = TransactionStatus::Failed;
+            tx.direction = TransactionDirection::Outgoing;
+            tx.unit = CurrencyUnit::custom("stamp");
+        }
+        w.db.add_transaction(tx.clone()).await.unwrap();
+        if event == "ambiguous" {
+            tx.saga_id = Some(uuid::Uuid::new_v4());
+            w.db.add_transaction(tx).await.unwrap();
+        }
+        let r = w
+            .original_receipt(
+                event.into(),
+                url.clone(),
+                CurrencyUnit::Sat,
+                proofs,
+                proof_count,
+                1,
+            )
+            .unwrap();
+        w.save(&r).await.unwrap();
+    }
+    drop(w);
+    let restarted = reopen(&dir, &url, CurrencyUnit::Sat).await;
+    assert!(!restarted.reconcile("partial").await.unwrap());
+    assert!(restarted
+        .reconcile("ambiguous")
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("ambiguous"));
+    assert!(restarted
+        .reconcile("wrong-binding")
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("binding mismatch"));
+    assert_eq!(m.requests.load(Ordering::SeqCst), 0);
+    server.abort();
 }
 
 #[tokio::test]
@@ -425,6 +641,11 @@ pub(super) async fn reopen(
     wallets.insert((url.to_string(), unit.to_string()), wallet);
     Arc::new(CashuWallet {
         db,
+        history: Some(
+            history::TransactionHistory::open(dir.path().join("test.cdk018.sqlite"))
+                .await
+                .unwrap(),
+        ),
         wallets,
         gate: Mutex::new(()),
         workers: Arc::new(Semaphore::new(MAX_PAYMENT_WORKERS)),
@@ -724,7 +945,8 @@ async fn bad_spent_or_invalid_ticket_does_not_permanently_block_good_event() {
             m.spent.lock().await.insert(proof.y().unwrap().to_string());
         }
         let bad = Token::new(url.clone(), vec![proof], None, CurrencyUnit::Sat).to_string();
-        assert!(w.pay("bad".into(), parse(&bad), 1, 3000).await.is_err());
+        let error = w.pay("bad".into(), parse(&bad), 1, 3000).await.unwrap_err();
+        assert_eq!(error.is::<InvalidTicket>(), invalid_signature);
         assert!(!w.confirmed("bad").await.unwrap());
         let good = m.token(&url, 1);
         assert_eq!(

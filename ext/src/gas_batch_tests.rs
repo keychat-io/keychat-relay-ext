@@ -6,6 +6,7 @@ fn config(size: usize) -> BatchConfig {
     BatchConfig {
         enabled: true,
         size,
+        max_wait_seconds: 30,
         ..Default::default()
     }
 }
@@ -22,6 +23,26 @@ async fn warm(w: &CashuWallet, url: &MintUrl, unit: &CurrencyUnit) {
         .await
         .unwrap();
     w.initialize_batch(&config(10)).await.unwrap();
+}
+
+async fn add_wallet(w: &mut Arc<CashuWallet>, url: &MintUrl, unit: CurrencyUnit) {
+    let wallet = WalletBuilder::new()
+        .mint_url(url.clone())
+        .unit(unit.clone())
+        .seed([42; 64])
+        .localstore(w.db.clone())
+        .without_rate_limiting()
+        .build()
+        .unwrap();
+    Arc::get_mut(w)
+        .unwrap()
+        .wallets
+        .insert(bucket_key(url, &unit), wallet);
+    w.wallet(url, &unit)
+        .unwrap()
+        .keysets(KeysetLoadPolicy::Refresh)
+        .await
+        .unwrap();
 }
 async fn wait_for(mut predicate: impl AsyncFnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -229,10 +250,21 @@ async fn lost_batch_response_recovers_fixed_original_without_second_swap() {
                 .await
                 .unwrap();
         }
-        w.batch_tick(&cfg, 100).await.unwrap();
+        assert_eq!(w.batch_tick(&cfg, 100).await.unwrap(), BatchTick::Retry);
         assert_eq!(m.swaps.load(Ordering::SeqCst), 1);
-        w.batch_tick(&cfg, 101).await.unwrap();
+        for i in 2..4 {
+            w.enqueue_at(event(i), parsed(&m.token(&url, 1)), 1, &cfg, 100)
+                .await
+                .unwrap();
+        }
+        m.mode.store(4, Ordering::SeqCst);
+        assert_eq!(w.batch_tick(&cfg, 101).await.unwrap(), BatchTick::Retry);
+        assert!(!w.load(&event(0)).await.unwrap().unwrap().paid);
+        assert!(w.load(&event(2)).await.unwrap().unwrap().batch_id.is_none());
+        m.mode.store(mode, Ordering::SeqCst);
+        assert_eq!(w.batch_tick(&cfg, 102).await.unwrap(), BatchTick::Drain);
         assert_eq!(w.load(&event(0)).await.unwrap().unwrap().paid, mode == 1);
+        assert!(w.load(&event(2)).await.unwrap().unwrap().batch_id.is_none());
         assert_eq!(w.admission_status(&event(0)).await.unwrap(), Some(true));
         assert_eq!(m.swaps.load(Ordering::SeqCst), 1);
         server.abort();
@@ -360,23 +392,7 @@ async fn mint_unit_buckets_do_not_share_threshold_and_net_fee_is_per_input() {
         (&url2, CurrencyUnit::Sat),
         (&url3, CurrencyUnit::custom("stamp")),
     ] {
-        let wallet = WalletBuilder::new()
-            .mint_url(url.clone())
-            .unit(unit.clone())
-            .seed([42; 64])
-            .localstore(w.db.clone())
-            .without_rate_limiting()
-            .build()
-            .unwrap();
-        Arc::get_mut(&mut w)
-            .unwrap()
-            .wallets
-            .insert((url.to_string(), unit.to_string()), wallet);
-        w.wallet(url, &unit)
-            .unwrap()
-            .keysets(KeysetLoadPolicy::Refresh)
-            .await
-            .unwrap();
+        add_wallet(&mut w, url, unit).await;
     }
     warm(&w, &url, &CurrencyUnit::Sat).await;
     let cfg = config(10);
@@ -407,7 +423,8 @@ async fn mint_unit_buckets_do_not_share_threshold_and_net_fee_is_per_input() {
         m2.swaps.load(Ordering::SeqCst) + m3.swaps.load(Ordering::SeqCst),
         0
     );
-    w.batch_tick(&cfg, 130).await.unwrap();
+    assert_eq!(w.batch_tick(&cfg, 130).await.unwrap(), BatchTick::Drain);
+    assert_eq!(w.batch_tick(&cfg, 130).await.unwrap(), BatchTick::Idle);
     assert_eq!(m2.swaps.load(Ordering::SeqCst), 1);
     assert_eq!(m3.swaps.load(Ordering::SeqCst), 1);
     let transactions =
@@ -434,10 +451,176 @@ async fn aggregate_bounds_flush_smaller_groups_without_hiding_multiple_swaps() {
     w.batch_tick(&cfg, 100).await.unwrap();
     assert_eq!(m.swaps.load(Ordering::SeqCst), 1);
     // Remaining seven haven't reached the ten-event threshold or age.
-    w.batch_tick(&cfg, 130).await.unwrap();
+    assert_eq!(w.batch_tick(&cfg, 130).await.unwrap(), BatchTick::Drain);
+    assert_eq!(w.batch_tick(&cfg, 130).await.unwrap(), BatchTick::Drain);
+    assert_eq!(w.batch_tick(&cfg, 130).await.unwrap(), BatchTick::Idle);
     assert_eq!(m.swaps.load(Ordering::SeqCst), 4);
     for tx in w.db.list_transactions(None, None, None).await.unwrap() {
         assert!(u64::from(tx.amount) <= 3);
     }
     server.abort();
 }
+
+#[test]
+fn pressure_uses_exact_thresholds_and_rounds_up_for_small_queues() {
+    use QueuePressure::*;
+    for (pending, expected) in [
+        (4_999, Normal),
+        (5_000, Half),
+        (7_999, Half),
+        (8_000, High),
+        (9_499, High),
+        (9_500, Critical),
+        (9_999, Critical),
+        (10_000, Full),
+        (12_000, Full),
+    ] {
+        assert_eq!(QueuePressure::at(pending, 10_000), expected);
+    }
+    assert_eq!(QueuePressure::at(4, 9), Normal);
+    assert_eq!(QueuePressure::at(5, 9), Half);
+    assert_eq!(QueuePressure::at(7, 9), Half);
+    assert_eq!(QueuePressure::at(8, 9), High);
+    assert_eq!(QueuePressure::at(9, 9), Full);
+}
+
+#[tokio::test]
+async fn half_pressure_flushes_early_and_overload_epoch_resets_only_after_draining() {
+    let (w, m, url, _dir, server) = fixture(CurrencyUnit::Sat, 0).await;
+    warm(&w, &url, &CurrencyUnit::Sat).await;
+    let cfg = BatchConfig {
+        max_pending: 10,
+        ..config(10)
+    };
+    let key = bucket_key(&url, &CurrencyUnit::Sat);
+    for i in 0..4 {
+        w.enqueue_at(event(i), parsed(&m.token(&url, 1)), 1, &cfg, 100)
+            .await
+            .unwrap();
+    }
+    assert_eq!(w.batch_tick(&cfg, 100).await.unwrap(), BatchTick::Idle);
+    assert_eq!(m.swaps.load(Ordering::SeqCst), 0);
+    w.enqueue_at(event(4), parsed(&m.token(&url, 1)), 1, &cfg, 100)
+        .await
+        .unwrap();
+    assert_eq!(w.batch_tick(&cfg, 100).await.unwrap(), BatchTick::Idle);
+    assert_eq!(m.swaps.load(Ordering::SeqCst), 1);
+
+    let mut previous_epoch = 0;
+    for offset in [10, 30] {
+        for i in 0..10 {
+            w.enqueue_checked(
+                event(offset + i),
+                parsed(&m.token(&url, 1)),
+                1,
+                &cfg,
+                100,
+                |pressure, epoch| {
+                    assert_eq!(pressure, QueuePressure::at(i as usize, 10));
+                    if i < 8 {
+                        assert_eq!(epoch, 0);
+                    } else if i == 8 {
+                        assert!(epoch > previous_epoch);
+                        previous_epoch = epoch;
+                    } else {
+                        assert_eq!(epoch, previous_epoch);
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let state = w.registration.lock().await;
+        assert_eq!(
+            state.pending.pressure(&key, 10),
+            (QueuePressure::Full, previous_epoch)
+        );
+        drop(state);
+        w.enqueue_with_admission(event(offset), parsed(&m.token(&url, 1)), 1, &cfg, |_, _| {
+            panic!("full-queue replay must bypass the source gate")
+        })
+        .await
+        .unwrap();
+        let error = w
+            .enqueue_with_admission(event(50), parsed(&m.token(&url, 1)), 1, &cfg, |_, _| {
+                panic!("full queue must reject before checking the source gate")
+            })
+            .await
+            .unwrap_err();
+        assert!(error.is::<QueueFull>());
+        w.batch_tick(&cfg, 100).await.unwrap();
+        assert!(w.registration.lock().await.pending.is_empty());
+    }
+    assert_eq!(m.swaps.load(Ordering::SeqCst), 3);
+    server.abort();
+}
+
+#[tokio::test]
+async fn an_unbuildable_group_rotates_behind_another_mint() {
+    let (mut w, m, url, _dir, server) = fixture(CurrencyUnit::Sat, 0).await;
+    let (_other, other_mint, other_url, _other_dir, other_server) =
+        fixture(CurrencyUnit::Sat, 0).await;
+    add_wallet(&mut w, &other_url, CurrencyUnit::Sat).await;
+    warm(&w, &url, &CurrencyUnit::Sat).await;
+    let cfg = config(2);
+    for i in 0..2 {
+        w.enqueue_at(event(i), parsed(&m.token(&url, 2)), 1, &cfg, 100)
+            .await
+            .unwrap();
+    }
+    for i in 2..4 {
+        w.enqueue_at(
+            event(i),
+            parsed(&other_mint.token(&other_url, 1)),
+            1,
+            &cfg,
+            100,
+        )
+        .await
+        .unwrap();
+    }
+    // Simulate tighter input limits after these earlier admissions.
+    Arc::get_mut(&mut w).unwrap().input_limits.max_amount = 1;
+    assert!(w.batch_tick(&cfg, 100).await.is_err());
+    assert_eq!(m.requests.load(Ordering::SeqCst), 0);
+    w.batch_tick(&cfg, 100).await.unwrap();
+    assert!(w.load(&event(2)).await.unwrap().unwrap().paid);
+    assert_eq!(other_mint.swaps.load(Ordering::SeqCst), 1);
+    server.abort();
+    other_server.abort();
+}
+
+#[tokio::test]
+async fn a_cached_but_rotated_keyset_still_requests_metadata_refresh() {
+    let (w, current, url, _dir, server) = fixture(CurrencyUnit::Sat, 0).await;
+    let (other, _stale, old_url, _other_dir, other_server) = fixture(CurrencyUnit::Sat, 0).await;
+    warm(&other, &old_url, &CurrencyUnit::Sat).await;
+    let stale_metadata = other.db.get_mint_keysets(old_url).await.unwrap().unwrap();
+    w.db.add_mint(url.clone(), None).await.unwrap();
+    w.db.add_mint_keysets(url.clone(), stale_metadata)
+        .await
+        .unwrap();
+
+    let cfg = config(10);
+    let token = current.token(&url, 1);
+    let error = w
+        .enqueue(event(1), parsed(&token), 1, &cfg)
+        .await
+        .unwrap_err();
+    assert!(!error.is::<InvalidTicket>());
+    assert!(w
+        .registration
+        .lock()
+        .await
+        .refresh
+        .contains(&bucket_key(&url, &CurrencyUnit::Sat)));
+    w.batch_tick(&cfg, 100).await.unwrap();
+    w.enqueue(event(1), parsed(&token), 1, &cfg).await.unwrap();
+    assert_eq!(current.requests.load(Ordering::SeqCst), 0);
+    server.abort();
+    other_server.abort();
+}
+
+#[path = "gas_batch_load_tests.rs"]
+mod load;

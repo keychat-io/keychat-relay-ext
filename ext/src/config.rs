@@ -342,11 +342,53 @@ mod tests {
         assert_eq!(c.compute_price(104857600).unwrap(), 2);
         assert!(c.compute_price(104857601).is_err());
     }
+
+    #[test]
+    fn batch_defaults_apply_only_when_enabled_and_explicit_values_survive() {
+        let template = gas_config();
+        let without_batch = include_str!("../gas.toml").split("[batch]").next().unwrap();
+        let legacy: Config = toml::from_str(without_batch).unwrap();
+        assert!(!legacy.batch.enabled);
+
+        let enabled: Config =
+            toml::from_str(&format!("{without_batch}[batch]\nenabled = true")).unwrap();
+        assert_eq!(enabled.batch, template.batch);
+        assert_eq!(enabled.batch.size, 50);
+        assert_eq!(enabled.batch.max_wait_seconds, 10);
+        assert_eq!(enabled.batch.max_pending, 10_000);
+        assert_eq!(enabled.batch.stamp_requests_per_minute, 600);
+        assert_eq!(enabled.batch.stamp_burst, 30);
+
+        let explicit: Config = toml::from_str(&format!(
+            "{without_batch}[batch]\nenabled = true\nsize = 10\nmax_wait_seconds = 30\n\
+             max_pending = 100\nstamp_requests_per_minute = 120\nstamp_burst = 10"
+        ))
+        .unwrap();
+        assert_eq!(
+            explicit.batch,
+            BatchConfig {
+                enabled: true,
+                size: 10,
+                max_wait_seconds: 30,
+                max_pending: 100,
+                stamp_requests_per_minute: 120,
+                stamp_burst: 10,
+            }
+        );
+
+        let mut partial: Config = toml::from_str(&format!(
+            "{without_batch}[batch]\nenabled = true\nmax_pending = 20"
+        ))
+        .unwrap();
+        assert_eq!(partial.batch.size, 10);
+        assert_eq!(partial.batch.max_pending, 20);
+        partial.validate().unwrap();
+    }
 }
 
 /// Gas-only. Omitted configuration preserves synchronous receipt admission.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[serde(from = "BatchInput")]
 pub struct BatchConfig {
     pub enabled: bool,
     pub size: usize,
@@ -355,15 +397,49 @@ pub struct BatchConfig {
     pub stamp_requests_per_minute: u32,
     pub stamp_burst: u32,
 }
+
+#[derive(Deserialize)]
+struct BatchInput {
+    enabled: Option<bool>,
+    size: Option<usize>,
+    max_wait_seconds: Option<u64>,
+    max_pending: Option<usize>,
+    stamp_requests_per_minute: Option<u32>,
+    stamp_burst: Option<u32>,
+}
+
+impl From<BatchInput> for BatchConfig {
+    fn from(input: BatchInput) -> Self {
+        let defaults = Self::default();
+        let max_pending = input.max_pending.unwrap_or(defaults.max_pending);
+        // Preserve older partial configurations with a small explicit cap.
+        let default_size = if max_pending < defaults.size {
+            10
+        } else {
+            defaults.size
+        };
+        Self {
+            enabled: input.enabled.unwrap_or(defaults.enabled),
+            size: input.size.unwrap_or(default_size),
+            max_wait_seconds: input.max_wait_seconds.unwrap_or(defaults.max_wait_seconds),
+            max_pending,
+            stamp_requests_per_minute: input
+                .stamp_requests_per_minute
+                .unwrap_or(defaults.stamp_requests_per_minute),
+            stamp_burst: input.stamp_burst.unwrap_or(defaults.stamp_burst),
+        }
+    }
+}
+
 impl Default for BatchConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            size: 10,
-            max_wait_seconds: 30,
-            max_pending: 100,
-            stamp_requests_per_minute: 120,
-            stamp_burst: 10,
+            size: 50,
+            max_wait_seconds: 10,
+            max_pending: 10_000,
+            stamp_requests_per_minute: 600,
+            stamp_burst: 30,
         }
     }
 }

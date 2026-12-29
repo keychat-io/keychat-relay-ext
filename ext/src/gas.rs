@@ -11,7 +11,7 @@ extern crate tracing;
 pub mod cashu;
 pub mod config;
 pub mod metrics;
-use cashu::CashuWallet;
+use cashu::{CashuWallet, InvalidTicket, QueueFull};
 use config::{Config, Opts};
 use futures::StreamExt;
 use ga::{
@@ -22,8 +22,8 @@ use gas::{
     subscription_server::{Subscription, SubscriptionServer},
     EventInfo, EventInfos, EventTag, EventTags, EventsRequest,
 };
-use metrics::{LimiterState, Metric, MetricsMpmc};
-use std::sync::Arc;
+use metrics::{AdmissionRejection, LimiterState, Metric, MetricsMpmc};
+use std::{net::IpAddr, sync::Arc};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -88,7 +88,48 @@ fn deny(message: &str) -> EventReply {
         message: Some(message.into()),
     }
 }
+
+const QUEUE_FULL_RETRY: &str = "payment queue is full; retry the same event";
+const QUEUE_OVERLOADED_RETRY: &str = "payment queue is overloaded; retry the same event";
+const ADMISSION_UNAVAILABLE_RETRY: &str = "payment admission unavailable; retry the same event";
+
+#[derive(Debug)]
+struct QueueOverloaded;
+
+impl std::fmt::Display for QueueOverloaded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(QUEUE_OVERLOADED_RETRY)
+    }
+}
+
+impl std::error::Error for QueueOverloaded {}
+
 impl Handler {
+    fn wallet_rejection(
+        &self,
+        ip: Option<&str>,
+        error: anyhow::Error,
+        retry_message: &str,
+    ) -> EventReply {
+        if error.is::<InvalidTicket>() {
+            if let Some(ip) = ip {
+                self.state
+                    .limiter
+                    .cashu_failed_count(ip, &self.state.config.limits);
+            }
+            return deny("invalid cashu token");
+        }
+        let (cause, message) = if error.is::<QueueFull>() {
+            (AdmissionRejection::QueueFull, QUEUE_FULL_RETRY)
+        } else if error.is::<QueueOverloaded>() {
+            (AdmissionRejection::Overloaded, QUEUE_OVERLOADED_RETRY)
+        } else {
+            (AdmissionRejection::BackendUnavailable, retry_message)
+        };
+        self.state.limiter.record_admission_rejection(cause);
+        deny(message)
+    }
+
     async fn admit(&self, request: &EventRequest) -> EventReply {
         let Some(event) = request.event.as_ref() else {
             return deny("empty event");
@@ -121,7 +162,12 @@ impl Handler {
                     return deny("original payment unresolved; retry the same event")
                 }
                 Ok(None) => {}
-                Err(_) => return deny("payment status unavailable"),
+                Err(_) => {
+                    self.state
+                        .limiter
+                        .record_admission_rejection(AdmissionRejection::BackendUnavailable);
+                    return deny("payment status unavailable; retry the same event");
+                }
             }
             let Some(token) = event.cashu.as_ref().filter(|t| !t.is_empty()) else {
                 return deny("please pay by cashu");
@@ -136,20 +182,38 @@ impl Handler {
             };
             let mint = parsed.mint.to_string();
             let unit = parsed.unit.to_string();
-            let ip = request.ip_addr();
-            if self.state.limiter.cashu_failed_check(ip, &conf.limits) {
+            let ip = request.ip_addr().parse::<IpAddr>().ok();
+            let failure_key = ip.map(|addr| addr.to_canonical().to_string());
+            if failure_key
+                .as_deref()
+                .is_some_and(|key| self.state.limiter.cashu_failed_check(key, &conf.limits))
+            {
                 return deny("payment rate limit exceeded");
             }
             if conf.batch.enabled {
-                if self
+                if let Err(error) = self
                     .state
                     .wallet
-                    .enqueue(id, parsed, price, &conf.batch)
+                    .enqueue_with_admission(id, parsed, price, &conf.batch, |pressure, episode| {
+                        if self.state.limiter.queue_source_allowed(
+                            pressure,
+                            episode,
+                            (&mint, &unit),
+                            request.auth_pubkey.as_deref(),
+                            ip,
+                        ) {
+                            Ok(())
+                        } else {
+                            Err(QueueOverloaded.into())
+                        }
+                    })
                     .await
-                    .is_err()
                 {
-                    self.state.limiter.cashu_failed_count(ip, &conf.limits);
-                    return deny("payment admission unavailable; retry the same event");
+                    return self.wallet_rejection(
+                        failure_key.as_deref(),
+                        error,
+                        ADMISSION_UNAVAILABLE_RETRY,
+                    );
                 }
                 return EventReply {
                     decision: 1,
@@ -173,9 +237,12 @@ impl Handler {
                         });
                     }
                 }
-                Err(_) => {
-                    self.state.limiter.cashu_failed_count(ip, &conf.limits);
-                    return deny("payment unconfirmed; retry the same event");
+                Err(error) => {
+                    return self.wallet_rejection(
+                        failure_key.as_deref(),
+                        error,
+                        "payment unconfirmed; retry the same event",
+                    );
                 }
             }
         }
@@ -303,6 +370,238 @@ mod tests {
             ..Default::default()
         }
     }
+
+    fn paid_request(id: u64, token: String, ip: &str) -> EventRequest {
+        let mut request = request(4, Some(token));
+        let event = request.event.as_mut().unwrap();
+        event.id[..8].copy_from_slice(&id.to_le_bytes());
+        request.ip_addr = Some(ip.into());
+        request
+    }
+
+    async fn warm_admission(wallet: &Arc<CashuWallet>, token: String) {
+        let token = cashu::parse_token(&token, &config::InputLimits::default()).unwrap();
+        wallet
+            .pay(format!("{:064x}", u64::MAX), token, 1, 3_000)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn retries_and_full_queue_do_not_penalize_valid_tickets_or_block_replays() {
+        let (wallet, mint, url, _dir, server) = cashu::tests::fixture(CurrencyUnit::Sat, 0).await;
+        let mut config: Config = toml::from_str(include_str!("../gas.toml")).unwrap();
+        config.fee.mints = vec![url.clone()];
+        config.batch.size = 1;
+        config.batch.max_pending = 2;
+        config.limits.cashu_failed.allow = 1;
+        let handler = Handler {
+            state: Arc::new(State {
+                config,
+                wallet,
+                limiter: LimiterState::with_capacity(10),
+                metrics: flume::unbounded(),
+                events: tokio::sync::broadcast::channel(10),
+            }),
+        };
+        let claimed = mint.token(&url, 1);
+        let first = paid_request(1, claimed.clone(), "192.0.2.1");
+        for _ in 0..3 {
+            let reply = handler.admit(&first).await;
+            assert_eq!(reply.decision, 2);
+            assert_eq!(reply.message.as_deref(), Some(ADMISSION_UNAVAILABLE_RETRY));
+        }
+        warm_admission(&handler.state.wallet, mint.token(&url, 1)).await;
+        assert_eq!(handler.admit(&first).await.decision, 1);
+
+        let mut duplicate_proof = paid_request(2, claimed, "192.0.2.1");
+        let reply = handler.admit(&duplicate_proof).await;
+        assert_eq!(reply.message.as_deref(), Some("invalid cashu token"));
+        let new_payment = paid_request(3, mint.token(&url, 1), "192.0.2.1");
+        let reply = handler.admit(&new_payment).await;
+        assert_eq!(
+            reply.message.as_deref(),
+            Some("payment rate limit exceeded")
+        );
+
+        duplicate_proof.ip_addr = None;
+        let reply = handler.admit(&duplicate_proof).await;
+        assert_eq!(reply.message.as_deref(), Some("invalid cashu token"));
+        let mut second = paid_request(4, mint.token(&url, 1), "");
+        second.ip_addr = None;
+        assert_eq!(handler.admit(&second).await.decision, 1);
+        let excess = paid_request(5, mint.token(&url, 1), "192.0.2.2");
+        for _ in 0..3 {
+            let reply = handler.admit(&excess).await;
+            assert_eq!(reply.decision, 2);
+            assert_eq!(reply.message.as_deref(), Some(QUEUE_FULL_RETRY));
+        }
+        let mut replay = first;
+        replay.event.as_mut().unwrap().cashu = None;
+        assert_eq!(handler.admit(&replay).await.decision, 1);
+        let mut free = new_payment;
+        free.event.as_mut().unwrap().kind = 1;
+        assert_eq!(handler.admit(&free).await.decision, 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn synchronous_payment_timeout_and_bad_ticket_have_distinct_penalties() {
+        use std::{sync::atomic::Ordering, time::Duration};
+
+        let (wallet, mint, url, _dir, server) =
+            cashu::tests::fixture(CurrencyUnit::Sat, 1_000).await;
+        let mut config: Config = toml::from_str(include_str!("../gas.toml")).unwrap();
+        config.batch.enabled = false;
+        config.fee.mints = vec![url.clone()];
+        config.timeout_ms = 500;
+        config.limits.cashu_failed.allow = 1;
+        let handler = Handler {
+            state: Arc::new(State {
+                config,
+                wallet,
+                limiter: LimiterState::with_capacity(10),
+                metrics: flume::unbounded(),
+                events: tokio::sync::broadcast::channel(10),
+            }),
+        };
+        let first = paid_request(1, mint.token(&url, 2), "192.0.2.1");
+        mint.mode.store(8, Ordering::SeqCst);
+        let reply = handler.admit(&first).await;
+        assert_eq!(
+            reply.message.as_deref(),
+            Some("payment unconfirmed; retry the same event")
+        );
+        mint.mode.store(0, Ordering::SeqCst);
+        mint.release_swap.notify_one();
+        let id = faster_hex::hex_string(&first.event.as_ref().unwrap().id);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), handler.state.wallet.confirmed(&id))
+                .await
+                .unwrap()
+                .unwrap()
+        );
+
+        let bad = paid_request(2, mint.token(&url, 1), "::ffff:192.0.2.1");
+        let reply = handler.admit(&bad).await;
+        assert_eq!(reply.message.as_deref(), Some("invalid cashu token"));
+        let next = paid_request(3, mint.token(&url, 2), "192.0.2.1");
+        let reply = handler.admit(&next).await;
+        assert_eq!(
+            reply.message.as_deref(),
+            Some("payment rate limit exceeded")
+        );
+        let mut replay = first;
+        replay.event.as_mut().unwrap().cashu = None;
+        assert_eq!(handler.admit(&replay).await.decision, 1);
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn congested_admission_contains_concurrent_sources_with_room_for_nat_peers() {
+        let mut config: Config = toml::from_str(include_str!("../gas.toml")).unwrap();
+        let budget = cdk::wallet::RateLimitConfig::try_new(
+            config.batch.stamp_burst,
+            config.batch.stamp_requests_per_minute,
+        )
+        .unwrap();
+        let (wallet, mint, url, _dir, server) =
+            cashu::tests::fixture_with_rate_limit(CurrencyUnit::custom("stamp"), 0, Some(budget))
+                .await;
+        config.stamp.as_mut().unwrap().mint = url.clone();
+        config.batch.max_pending = 400;
+        config.limits.cashu_failed.allow = 1;
+        warm_admission(&wallet, mint.token(&url, 1)).await;
+        let handler = Handler {
+            state: Arc::new(State {
+                config,
+                wallet,
+                limiter: LimiterState::with_capacity(10),
+                metrics: flume::unbounded(),
+                events: tokio::sync::broadcast::channel(10),
+            }),
+        };
+        for id in 0..320 {
+            let request = paid_request(id, mint.token(&url, 1), "192.0.2.1");
+            assert_eq!(handler.admit(&request).await.decision, 1);
+        }
+        let mut attempts = tokio::task::JoinSet::new();
+        for id in 320..384 {
+            let handler = handler.clone();
+            let mut request = paid_request(id, mint.token(&url, 1), "192.0.2.1");
+            request.auth_pubkey = Some(vec![1; 32]);
+            // The event author can change independently of the authenticated session.
+            request.event.as_mut().unwrap().pubkey = vec![id as u8; 32];
+            attempts.spawn(async move { handler.admit(&request).await });
+        }
+        let mut accepted = 0;
+        let mut overloaded = 0;
+        while let Some(reply) = attempts.join_next().await {
+            let reply = reply.unwrap();
+            match (reply.decision, reply.message.as_deref()) {
+                (1, None) => accepted += 1,
+                (2, Some(QUEUE_OVERLOADED_RETRY)) => overloaded += 1,
+                _ => panic!("unexpected admission reply: {reply:?}"),
+            }
+        }
+        assert!(accepted >= 30);
+        assert!(overloaded > 0);
+        let mut peer = paid_request(384, mint.token(&url, 1), "192.0.2.1");
+        peer.auth_pubkey = Some(vec![2; 32]);
+        assert_eq!(handler.admit(&peer).await.decision, 1);
+        let mut free = paid_request(385, mint.token(&url, 1), "192.0.2.1");
+        free.event.as_mut().unwrap().kind = 1;
+        free.auth_pubkey = Some(vec![1; 32]);
+        assert_eq!(handler.admit(&free).await.decision, 1);
+        let mut replay = paid_request(0, mint.token(&url, 1), "192.0.2.1");
+        replay.event.as_mut().unwrap().cashu = None;
+        replay.auth_pubkey = Some(vec![1; 32]);
+        assert_eq!(handler.admit(&replay).await.decision, 1);
+        let worker = handler
+            .state
+            .wallet
+            .start_batch_worker(handler.state.config.batch.clone());
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            use cdk_common::wallet::{TransactionDirection, TransactionStatus};
+            loop {
+                let merged = handler
+                    .state
+                    .wallet
+                    .db
+                    .list_transactions(
+                        Some(url.clone()),
+                        Some(TransactionDirection::Incoming),
+                        Some(CurrencyUnit::custom("stamp")),
+                    )
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|t| {
+                        t.status == TransactionStatus::Completed && u64::from(t.amount) == 50
+                    })
+                    .count();
+                if merged >= 2 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // Wait for the serialized settlement worker to finalize its local updates.
+            assert!(handler
+                .state
+                .wallet
+                .confirmed(&format!("{:064x}", u64::MAX))
+                .await
+                .unwrap());
+        })
+        .await
+        .expect("Stamp batches should settle with the configured HTTP budget");
+        let mut recovered = paid_request(386, mint.token(&url, 1), "192.0.2.1");
+        recovered.auth_pubkey = Some(vec![1; 32]);
+        assert_eq!(handler.admit(&recovered).await.decision, 1);
+        worker.abort();
+        server.abort();
+    }
+
     #[tokio::test]
     async fn gas_forwards_outer_metadata_on_the_existing_subscription() {
         let (wallet, _mint, url, _dir, server) = cashu::tests::fixture(CurrencyUnit::Sat, 0).await;

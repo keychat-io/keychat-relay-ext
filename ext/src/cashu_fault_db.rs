@@ -17,13 +17,14 @@ use std::{
     collections::HashMap,
     fmt,
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
         Arc,
     },
 };
 #[derive(Clone, Copy)]
 #[repr(u8)]
 pub enum CrashPoint {
+    Never = 0,
     Intent = 1,
     FirstClaim,
     BeforeSaga,
@@ -41,6 +42,8 @@ pub struct FaultDatabase {
     inner: DynDatabase,
     point: AtomicU8,
     pub fired: AtomicBool,
+    pub transaction_gets: AtomicUsize,
+    pub transaction_lists: AtomicUsize,
 }
 impl fmt::Debug for FaultDatabase {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -53,6 +56,8 @@ impl FaultDatabase {
             inner,
             point: AtomicU8::new(point as u8),
             fired: AtomicBool::new(false),
+            transaction_gets: AtomicUsize::new(0),
+            transaction_lists: AtomicUsize::new(0),
         })
     }
     fn hit(&self, p: CrashPoint) -> bool {
@@ -127,6 +132,7 @@ impl WalletDatabase<Error> for FaultDatabase {
         &self,
         transaction_id: TransactionId,
     ) -> Result<Option<Transaction>, Error> {
+        self.transaction_gets.fetch_add(1, Ordering::Relaxed);
         self.inner.get_transaction(transaction_id).await
     }
     async fn list_transactions(
@@ -135,6 +141,7 @@ impl WalletDatabase<Error> for FaultDatabase {
         direction: Option<TransactionDirection>,
         unit: Option<CurrencyUnit>,
     ) -> Result<Vec<Transaction>, Error> {
+        self.transaction_lists.fetch_add(1, Ordering::Relaxed);
         self.inner
             .list_transactions(mint_url, direction, unit)
             .await
