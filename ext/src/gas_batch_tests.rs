@@ -288,17 +288,107 @@ async fn lost_batch_response_recovers_fixed_original_without_second_swap() {
                 .unwrap();
         }
         m.mode.store(4, Ordering::SeqCst);
-        assert_eq!(w.batch_tick(&cfg, 101).await.unwrap(), BatchTick::Retry);
+        assert_eq!(w.batch_tick(&cfg, 101).await.unwrap(), BatchTick::Drain);
         assert!(!w.load(&event(0)).await.unwrap().unwrap().paid);
         assert!(w.load(&event(2)).await.unwrap().unwrap().batch_id.is_none());
+        m.mode.store(0, Ordering::SeqCst);
+        assert_eq!(w.batch_tick(&cfg, 102).await.unwrap(), BatchTick::Retry);
+        assert!(w.load(&event(2)).await.unwrap().unwrap().paid);
+        assert!(!w.load(&event(0)).await.unwrap().unwrap().paid);
         m.mode.store(mode, Ordering::SeqCst);
-        assert_eq!(w.batch_tick(&cfg, 102).await.unwrap(), BatchTick::Drain);
+        w.batch_tick(&cfg, 103).await.unwrap();
         assert_eq!(w.load(&event(0)).await.unwrap().unwrap().paid, mode == 1);
-        assert!(w.load(&event(2)).await.unwrap().unwrap().batch_id.is_none());
         assert_eq!(w.admission_status(&event(0)).await.unwrap(), Some(true));
-        assert_eq!(m.swaps.load(Ordering::SeqCst), 1);
+        assert_eq!(m.swaps.load(Ordering::SeqCst), 2);
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn bounded_same_mint_operations_recover_only_their_own_saga() {
+    let unit = CurrencyUnit::custom("stamp");
+    let (wallet, mint, url, _dir, server) = fixture(unit.clone(), 0).await;
+    warm(&wallet, &url, &unit).await;
+    let cfg = config(1);
+    let cap = MAX_ACTIVE_GAS_RECEIVES;
+    let mut paused_inputs = Vec::new();
+    for id in 0..=cap as u64 {
+        wallet
+            .enqueue_at(event(id), parsed(&mint.token(&url, 1)), 1, &cfg, 100)
+            .await
+            .unwrap();
+        let receipt = wallet.load(&event(id)).await.unwrap().unwrap();
+        paused_inputs.push(receipt.input_ys[0].clone());
+    }
+    mint.set_pending_checkstate(paused_inputs.iter().take(cap).cloned());
+    mint.mode.store(1, Ordering::SeqCst);
+    for _ in 0..cap {
+        wallet.batch_tick(&cfg, 100).await.unwrap();
+    }
+    mint.mode.store(0, Ordering::SeqCst);
+    assert_eq!(
+        wallet.batch_tick(&cfg, 100).await.unwrap(),
+        BatchTick::Retry
+    );
+    let initial_sagas = wallet.db.get_incomplete_sagas().await.unwrap();
+    assert_eq!(initial_sagas.len(), cap);
+    assert_eq!(mint.requests.load(Ordering::SeqCst), cap);
+    assert!(wallet
+        .load(&event(cap as u64))
+        .await
+        .unwrap()
+        .unwrap()
+        .batch_id
+        .is_none());
+
+    let recovered_batch = wallet
+        .load(&event(0))
+        .await
+        .unwrap()
+        .unwrap()
+        .batch_id
+        .unwrap();
+    let mut unaffected = BTreeSet::new();
+    for saga in initial_sagas {
+        let owner = wallet.gas_saga_owner(&saga).await.unwrap().unwrap();
+        if owner.event != recovered_batch {
+            unaffected.insert(saga.id);
+        }
+    }
+    assert_eq!(unaffected.len(), cap - 1);
+
+    mint.set_pending_checkstate(paused_inputs.iter().skip(1).take(cap - 1).cloned());
+    for _ in 0..=cap {
+        wallet.batch_tick(&cfg, 101).await.unwrap();
+    }
+    assert!(wallet.load(&event(0)).await.unwrap().unwrap().paid);
+    assert!(wallet.load(&event(cap as u64)).await.unwrap().unwrap().paid);
+    for id in 1..cap as u64 {
+        let receipt = wallet.load(&event(id)).await.unwrap().unwrap();
+        assert!(!receipt.paid && receipt.failure.is_none());
+    }
+    assert_eq!(
+        wallet
+            .db
+            .get_incomplete_sagas()
+            .await
+            .unwrap()
+            .iter()
+            .map(|saga| saga.id)
+            .collect::<BTreeSet<_>>(),
+        unaffected
+    );
+    assert_eq!(mint.requests.load(Ordering::SeqCst), cap + 2);
+    assert_eq!(mint.swaps.load(Ordering::SeqCst), cap + 1);
+    assert_eq!(
+        wallet
+            .db
+            .get_balance(Some(url), Some(unit), Some(vec![State::Unspent]))
+            .await
+            .unwrap(),
+        2
+    );
+    server.abort();
 }
 
 #[tokio::test]
@@ -612,7 +702,7 @@ async fn an_unbuildable_group_rotates_behind_another_mint() {
     }
     // Simulate tighter input limits after these earlier admissions.
     Arc::get_mut(&mut w).unwrap().input_limits.max_amount = 1;
-    assert!(w.batch_tick(&cfg, 100).await.is_err());
+    assert_eq!(w.batch_tick(&cfg, 100).await.unwrap(), BatchTick::Drain);
     assert_eq!(m.requests.load(Ordering::SeqCst), 0);
     w.batch_tick(&cfg, 100).await.unwrap();
     assert!(w.load(&event(2)).await.unwrap().unwrap().paid);
@@ -654,3 +744,55 @@ async fn a_cached_but_rotated_keyset_still_requests_metadata_refresh() {
 
 #[path = "gas_batch_load_tests.rs"]
 mod load;
+
+#[tokio::test]
+async fn transient_proxy_responses_retry_the_same_stamp_batch_across_restart() {
+    let unit = CurrencyUnit::custom("stamp");
+    for status in [422, 429, 503] {
+        let (wallet, mint, url, dir, server) = fixture(unit.clone(), 0).await;
+        warm(&wallet, &url, &unit).await;
+        let cfg = config(2);
+        for id in 1..=2 {
+            wallet
+                .enqueue(event(id), parsed(&mint.token(&url, 1)), 1, &cfg)
+                .await
+                .unwrap();
+        }
+        mint.set_swap_reply(status, "temporary upstream error");
+        wallet.batch_tick(&cfg, 100).await.unwrap();
+        let original = wallet.db.get_incomplete_sagas().await.unwrap().remove(0);
+        let tx_id = TransactionId::from_saga_id(original.id);
+        for tick in [100, 101, 102] {
+            wallet.batch_tick(&cfg, tick).await.unwrap();
+        }
+        assert_eq!(mint.requests.load(Ordering::SeqCst), 2);
+        assert_eq!(wallet.db.get_incomplete_sagas().await.unwrap(), [original]);
+        assert_eq!(wallet.registration.lock().await.pending.len(), 2);
+        assert_eq!(
+            wallet
+                .db
+                .get_transaction(tx_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TransactionStatus::Pending
+        );
+        drop(wallet);
+
+        mint.clear_swap_reply();
+        let wallet = reopen(&dir, &url, unit.clone()).await;
+        wallet.initialize_batch(&cfg).await.unwrap();
+        wallet.batch_tick(&cfg, 103).await.unwrap();
+        for id in 1..=2 {
+            let receipt = wallet.load(&event(id)).await.unwrap().unwrap();
+            assert!(receipt.paid && receipt.failure.is_none());
+            assert_eq!(receipt.transaction_id, Some(tx_id.to_string()));
+        }
+        assert!(wallet.db.get_incomplete_sagas().await.unwrap().is_empty());
+        assert!(wallet.registration.lock().await.pending.is_empty());
+        assert_eq!(mint.swaps.load(Ordering::SeqCst), 1);
+        assert_eq!(mint.requests.load(Ordering::SeqCst), 3);
+        server.abort();
+    }
+}

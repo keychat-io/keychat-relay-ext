@@ -168,3 +168,213 @@ async fn stamp_queue_admits_rebuilds_and_settles_10000() {
     );
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "10,000-payment streaming Stamp load with one unresolved batch"]
+async fn stamp_queue_settles_while_a_same_mint_batch_is_unresolved() {
+    use crate::cashu::tests::{fixture_batch, reopen_batch};
+
+    let started = Instant::now();
+    let unit = CurrencyUnit::custom("stamp");
+    let (wallet, mint, url, dir, server) = fixture_batch(unit.clone(), 0).await;
+    let cfg = BatchConfig {
+        enabled: true,
+        size: BATCH_SIZE,
+        max_wait_seconds: 2,
+        max_pending: LOAD_SIZE as usize,
+        ..BatchConfig::default()
+    };
+    warm(&wallet, &url, &unit).await;
+    wallet.initialize_batch(&cfg).await.unwrap();
+
+    let mut anomalous_inputs = BTreeSet::new();
+    let mut first_token = None;
+    for id in 0..BATCH_SIZE as u64 {
+        let token = mint.token(&url, 1);
+        wallet
+            .enqueue(event(id), parsed(&token), 1, &cfg)
+            .await
+            .unwrap();
+        let receipt = wallet.load(&event(id)).await.unwrap().unwrap();
+        assert!(anomalous_inputs.insert(receipt.input_ys[0].clone()));
+        first_token.get_or_insert(token);
+    }
+    mint.set_pending_checkstate(anomalous_inputs.iter().cloned());
+    mint.mode.store(1, Ordering::SeqCst);
+    let worker = wallet.start_batch_worker(cfg.clone());
+    wait_for(async || mint.matching_pending_checks.load(Ordering::SeqCst) > 0).await;
+    mint.mode.store(0, Ordering::SeqCst);
+    let operation = {
+        let sagas = wallet.db.get_incomplete_sagas().await.unwrap();
+        assert_eq!(sagas.len(), 1);
+        sagas[0].id
+    };
+    let anomaly = wallet
+        .load(&event(0))
+        .await
+        .unwrap()
+        .unwrap()
+        .batch_id
+        .unwrap();
+
+    let first_healthy = BATCH_SIZE as u64;
+    let halfway = LOAD_SIZE / 2;
+    for range in [first_healthy..halfway, halfway..LOAD_SIZE] {
+        let admissions = stream::iter(range).map(|id| {
+            let (wallet, mint, url, cfg) = (&wallet, &mint, &url, &cfg);
+            async move {
+                wallet
+                    .enqueue(event(id), parsed(&mint.token(url, 1)), 1, cfg)
+                    .await
+            }
+        });
+        let mut admissions = admissions.buffer_unordered(CONCURRENCY);
+        while let Some(result) = admissions.next().await {
+            result.unwrap();
+        }
+        // Check progress before submitting the second half, while the anomaly
+        // still occupies one of the same wallet's recovery slots.
+        wait_for(async || {
+            wallet
+                .load(&event(first_healthy))
+                .await
+                .unwrap()
+                .unwrap()
+                .paid
+        })
+        .await;
+        assert!(wallet.db.get_saga(&operation).await.unwrap().is_some());
+    }
+    tokio::time::timeout(Duration::from_secs(180), async {
+        while wallet.registration.lock().await.pending.len() != BATCH_SIZE {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("healthy Stamp settlement was blocked by the first saga");
+    assert_eq!(wallet.db.get_incomplete_sagas().await.unwrap().len(), 1);
+    assert!(
+        mint.matching_pending_checks.load(Ordering::SeqCst) <= 32,
+        "the anomalous batch retried too often"
+    );
+
+    let healthy_amount = LOAD_SIZE - BATCH_SIZE as u64;
+    assert_eq!(
+        wallet
+            .db
+            .get_balance(
+                Some(url.clone()),
+                Some(unit.clone()),
+                Some(vec![State::Unspent])
+            )
+            .await
+            .unwrap(),
+        healthy_amount
+    );
+    let mut healthy_receipts = BTreeMap::<String, BTreeSet<String>>::new();
+    for id in 0..LOAD_SIZE {
+        let receipt = wallet.load(&event(id)).await.unwrap().unwrap();
+        assert!(receipt.failure.is_none());
+        assert_eq!(receipt.input_ys.len(), 1);
+        let y = &receipt.input_ys[0];
+        let claim = hash(&[url.to_string().as_bytes(), y.as_bytes()]);
+        assert_eq!(
+            wallet
+                .db
+                .kv_read(NS, "proof-claims", &claim)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(receipt.event.as_bytes())
+        );
+        if id < first_healthy {
+            assert!(!receipt.paid && receipt.transaction_id.is_none());
+            assert_eq!(receipt.batch_id.as_deref(), Some(anomaly.as_str()));
+            assert!(anomalous_inputs.contains(y));
+        } else {
+            assert!(receipt.paid && receipt.batch_id.is_some());
+            assert!(healthy_receipts
+                .entry(receipt.transaction_id.unwrap())
+                .or_default()
+                .insert(y.clone()));
+        }
+    }
+    let transactions = wallet
+        .db
+        .list_transactions(Some(url.clone()), None, None)
+        .await
+        .unwrap();
+    let swap_count = mint.swaps.load(Ordering::SeqCst);
+    assert_eq!(swap_count, transactions.len());
+    assert_eq!(mint.requests.load(Ordering::SeqCst), swap_count);
+    let mut healthy_input_count = 0usize;
+    for tx in transactions {
+        let ys: BTreeSet<_> = tx.ys.iter().map(ToString::to_string).collect();
+        assert_eq!(u64::from(tx.amount), ys.len() as u64);
+        assert_eq!(tx.unit, unit);
+        assert_eq!(tx.direction, TransactionDirection::Incoming);
+        if tx.saga_id == Some(operation) {
+            assert_eq!(tx.status, TransactionStatus::Pending);
+            assert_eq!(ys, anomalous_inputs);
+        } else {
+            assert_eq!(tx.status, TransactionStatus::Completed);
+            assert_eq!(
+                healthy_receipts.remove(&tx.id().to_string()),
+                Some(ys.clone())
+            );
+            healthy_input_count += ys.len();
+        }
+    }
+    assert_eq!(healthy_input_count as u64, healthy_amount);
+    assert!(healthy_receipts.is_empty());
+
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+    drop(wallet);
+    let wallet = reopen_batch(&dir, &url, unit.clone()).await;
+    wallet.initialize_batch(&cfg).await.unwrap();
+    assert_eq!(wallet.registration.lock().await.pending.len(), BATCH_SIZE);
+    assert!(matches!(
+        wallet
+            .enqueue(event(LOAD_SIZE), parsed(&first_token.unwrap()), 1, &cfg)
+            .await
+            .unwrap_err()
+            .downcast_ref::<InvalidTicket>(),
+        Some(InvalidTicket::AlreadyClaimed)
+    ));
+    mint.set_pending_checkstate([]);
+    let worker = wallet.start_batch_worker(cfg);
+    wait_for(async || wallet.registration.lock().await.pending.is_empty()).await;
+    assert!(wallet.db.get_incomplete_sagas().await.unwrap().is_empty());
+    assert_eq!(mint.swaps.load(Ordering::SeqCst), swap_count);
+    let settled = wallet
+        .db
+        .get_transaction(TransactionId::from_saga_id(operation))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.status, TransactionStatus::Completed);
+    let transaction_id = settled.id().to_string();
+    for id in 0..first_healthy {
+        let receipt = wallet.load(&event(id)).await.unwrap().unwrap();
+        assert!(receipt.paid && receipt.failure.is_none());
+        assert_eq!(
+            receipt.transaction_id.as_deref(),
+            Some(transaction_id.as_str())
+        );
+    }
+    assert_eq!(
+        wallet
+            .db
+            .get_balance(Some(url), Some(unit), Some(vec![State::Unspent]))
+            .await
+            .unwrap(),
+        LOAD_SIZE
+    );
+    eprintln!(
+        "Streaming Stamp load preserved and recovered one anomalous batch across {swap_count} swaps in {:.3}s",
+        started.elapsed().as_secs_f64()
+    );
+    worker.abort();
+    server.abort();
+}

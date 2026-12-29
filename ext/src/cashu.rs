@@ -15,7 +15,7 @@ use cdk_common::{
     database::{self, WalletDatabase},
     wallet::{
         KeysetLoadPolicy, OperationData, ReceiveSagaState, Transaction, TransactionDirection,
-        TransactionId, TransactionStatus, WalletSagaState,
+        TransactionId, TransactionStatus, WalletSaga, WalletSagaState,
     },
     ProofsMethods,
 };
@@ -37,6 +37,7 @@ use zeroize::{Zeroize, Zeroizing};
 pub type Database = Arc<dyn WalletDatabase<database::Error> + Send + Sync>;
 const NS: &str = "keychat-receipts-v1";
 const MAX_PAYMENT_WORKERS: usize = 64;
+pub(super) const MAX_ACTIVE_GAS_RECEIVES: usize = 4;
 
 pub struct CashuWallet {
     pub db: Database,
@@ -712,16 +713,14 @@ impl CashuWallet {
         if r.recovery_outputs.is_some() || r.transaction_id.is_some() {
             return Ok(false);
         }
-        if !self.db.get_incomplete_sagas().await?.is_empty() {
+        let sagas = self.db.get_incomplete_sagas().await?;
+        if !self.gas_can_continue_with_sagas(r, &sagas, None).await? {
             return Ok(false);
         }
         // Evidence of *any* related transaction, including Failed or a partial
         // input set, prohibits creating a new operation. CDK 0.18 durably writes
         // a Pending transaction before post_swap; this receiver never prunes it.
-        if related
-            .iter()
-            .any(|t| !self.resolved_parent_transaction(r, t))
-        {
+        if !related.is_empty() {
             return Ok(false);
         }
         let ys = proofs.ys()?;
@@ -902,28 +901,38 @@ impl CashuWallet {
         if r.paid {
             return Ok(true);
         }
-        if r.original.is_none() {
+        if r.original.is_none() || r.failure.is_some() || self.mixed_resolution_pending(&r).await? {
             return Ok(false);
         }
-        if r.queued_at.is_some() {
-            // Accepted members are never collected standalone unless their
-            // immutable parent was durably resolved as a definitive failure.
+        let parent = if r.queued_at.is_some() {
+            // Standalone recovery of an accepted member requires its parent's
+            // durable fallback outcome and proof claims.
             let Some(parent) = &r.batch_id else {
                 return Ok(false);
             };
             let Some(batch) = self.load(parent).await? else {
                 return Ok(false);
             };
-            if batch.failure.is_none() {
+            if batch.failure.is_none()
+                || !batch
+                    .members
+                    .as_ref()
+                    .is_some_and(|members| members.contains(&r.event))
+            {
                 return Ok(false);
             }
             self.validate_batch(&batch).await?;
-        }
+            Some(batch)
+        } else {
+            None
+        };
         let original_proofs = self.original_proofs(&r).await?;
         self.claim_original(&r).await?;
         let w = self.wallet(&r.mint, &r.unit)?;
         let sagas = self.db.get_incomplete_sagas().await?;
-        let mut has_saga = false;
+        let async_gas = r.members.is_some() || r.queued_at.is_some();
+        let mut recovery_saga = None;
+        let mut initial_all_unspent = false;
         for s in &sagas {
             if s.mint_url != r.mint || s.unit != r.unit {
                 continue;
@@ -949,7 +958,33 @@ impl CashuWallet {
                     && saga_proofs.iter().all(|p| original_proofs.contains(p)),
                 "CDK operation differs from original proofs"
             );
-            has_saga = true;
+            if !self
+                .gas_can_continue_with_sagas(&r, &sagas, Some(s.id))
+                .await?
+            {
+                return Ok(false);
+            }
+            if async_gas {
+                let related = self.gas_receive_transactions(&r).await?;
+                ensure!(
+                    r.original
+                        .as_ref()
+                        .is_some_and(|original| data.token.as_ref() == Some(&original.token))
+                        && s.quote_id.is_none()
+                        && u64::from(s.amount) == r.amount
+                        && data.amount == Some(s.amount)
+                        && related.iter().all(|tx| {
+                            tx.saga_id == Some(s.id)
+                                && self.exact_receive_transaction(&r, tx)
+                                && self.validate_transaction_binding(&r, tx).is_ok()
+                        }),
+                    "conflicting GAS receive operation binding"
+                );
+            }
+            ensure!(
+                recovery_saga.replace(s.id).is_none(),
+                "ambiguous receive operation"
+            );
             r.recovery_attempted = true;
             self.save(&r).await?;
             let early = matches!(
@@ -977,59 +1012,34 @@ impl CashuWallet {
                     .await?;
                 let mut returned: Vec<_> = states.states.iter().map(|s| s.y.to_string()).collect();
                 returned.sort();
+                initial_all_unspent = states.states.iter().all(|s| s.state == State::Unspent);
                 if returned != r.input_ys
                     || !(states.states.iter().all(|s| s.state == State::Spent)
-                        || states.states.iter().all(|s| s.state == State::Unspent))
+                        || initial_all_unspent)
                 {
                     return Ok(false);
                 }
             }
-            if let (Some(outputs), Some(start), Some(end)) =
-                (&data.blinded_messages, data.counter_start, data.counter_end)
-            {
-                ensure!(
-                    end >= start && end - start <= 4096,
-                    "invalid recovery counter range"
-                );
-                let mut expected = Vec::new();
-                for keyset in outputs.iter().map(|o| o.keyset_id).collect::<HashSet<_>>() {
-                    let premints = PreMintSecrets::restore_batch(keyset, &self.seed, start, end)?;
-                    for p in premints.secrets {
-                        if let Some(o) = outputs
-                            .iter()
-                            .find(|o| o.blinded_secret == p.blinded_message.blinded_secret)
-                        {
-                            let y = cdk::dhke::hash_to_curve(&p.secret.to_bytes())?;
-                            expected.push((y.to_string(), o.amount.into()));
-                        }
-                    }
+            if let Some(plan) = mixed::OutputPlan::from_saga(s) {
+                let expected = plan.expected(self)?;
+                if let Some(previous) = &r.recovery_outputs {
+                    let mut previous = previous.clone();
+                    previous.sort_unstable();
+                    ensure!(previous == expected, "receive recovery plan changed");
                 }
-                ensure!(
-                    expected.len() == outputs.len(),
-                    "cannot identify receive recovery outputs"
-                );
                 r.recovery_outputs = Some(expected);
                 self.save(&r).await?;
             }
         }
-        if has_saga {
-            // This may replay the ORIGINAL CDK operation, never the new ticket.
-            // Snapshot all affected receipts before recovering this wallet.
-            // One receive is allowed at a time; do not recover unrelated sagas.
-            let others = sagas
-                .iter()
-                .filter(|s| s.mint_url == r.mint && s.unit == r.unit)
-                .count();
-            ensure!(
-                others == 1,
-                "multiple incomplete wallet operations require reconciliation"
-            );
-            let mut recovery_wallet = w.clone();
+        if let Some(operation) = recovery_saga {
             let recovery_client: Arc<dyn MintConnector + Send + Sync> =
                 if let Some(transport) = self.batch_mint_transport(&r.mint, &r.unit) {
                     Arc::new(BaseHttpClient::with_transport(
                         r.mint.clone(),
-                        recovery_transport::RecoveryTransport::batch(transport.clone()),
+                        recovery_transport::RecoveryTransport::batch(
+                            transport.clone(),
+                            initial_all_unspent,
+                        ),
                         None,
                     ))
                 } else {
@@ -1039,10 +1049,34 @@ impl CashuWallet {
                         None,
                     ))
                 };
-            recovery_wallet.set_client(recovery_client);
+            let recovery_wallet = if async_gas {
+                // CDK recovers every same-mint/unit saga it sees. Limit the
+                // wallet view to the one whose original has passed preflight.
+                WalletBuilder::new()
+                    .mint_url(r.mint.clone())
+                    .unit(r.unit.clone())
+                    .seed(*self.seed)
+                    .localstore(scoped_db::for_receive(
+                        &self.db,
+                        operation,
+                        &original_proofs,
+                    ))
+                    .without_rate_limiting()
+                    .shared_client(recovery_client)
+                    .build()?
+            } else {
+                let mut wallet = w.clone();
+                wallet.set_client(recovery_client);
+                wallet
+            };
             recovery_wallet.recover_incomplete_sagas().await?;
         }
-        let related = self.related_transactions(&r).await?;
+        let mut related = self.related_transactions(&r).await?;
+        if let Some(parent) = &parent {
+            related.retain(|tx| {
+                !(tx.status == TransactionStatus::Failed && self.bound_gas_transaction(parent, tx))
+            });
+        }
         if let Some(tx) = self.unique_receive_transaction(&r, &related)? {
             if tx.status != TransactionStatus::Completed
                 || u64::from(tx.amount) < r.price
@@ -1072,7 +1106,7 @@ impl CashuWallet {
                 if stored.len() != expected.len() || sum < r.price || sum != u64::from(tx.amount) {
                     return Ok(false);
                 }
-            } else if has_saga || r.recovery_attempted {
+            } else if recovery_saga.is_some() || r.recovery_attempted {
                 return Ok(false);
             }
             r.paid = true;
@@ -1108,9 +1142,15 @@ mod recovery_transport;
 #[path = "cashu_batch_transport.rs"]
 mod batch_transport;
 
+#[path = "cashu_scoped_db.rs"]
+mod scoped_db;
+
 #[path = "cashu_history.rs"]
 mod history;
 
 #[path = "gas_batch.rs"]
 mod batch;
+
+#[path = "gas_mixed.rs"]
+mod mixed;
 pub use batch::{QueueFull, QueuePressure};

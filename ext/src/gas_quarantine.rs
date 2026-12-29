@@ -93,6 +93,63 @@ impl CashuWallet {
         Ok(())
     }
 
+    pub(super) async fn quarantine_member_without_custody(
+        &self,
+        receipt: &mut Receipt,
+    ) -> anyhow::Result<bool> {
+        let Some(expected) = &receipt.recovery_outputs else {
+            return Ok(false);
+        };
+        if receipt.paid
+            || receipt.failure.is_some()
+            || !receipt.recovery_attempted
+            || receipt.queued_at.is_none()
+            || receipt.batch_id.is_none()
+        {
+            return Ok(false);
+        }
+        let related = self.gas_receive_transactions(receipt).await?;
+        let [tx] = related.as_slice() else {
+            return Ok(false);
+        };
+        if tx.status != TransactionStatus::Completed || !self.bound_gas_transaction(receipt, tx) {
+            return Ok(false);
+        }
+        let Some(operation) = tx.saga_id else {
+            return Ok(false);
+        };
+        let mut expected = expected.clone();
+        expected.sort_unstable();
+        if !self
+            .gas_can_continue_with_sagas(
+                receipt,
+                &self.db.get_incomplete_sagas().await?,
+                Some(operation),
+            )
+            .await?
+            || self.db.get_saga(&operation).await?.is_some()
+            || !self.db.get_reserved_proofs(&operation).await?.is_empty()
+            || !self.db.get_proofs_by_ys(tx.ys.clone()).await?.is_empty()
+            || !self
+                .no_isolated_output_custody(receipt, tx, &expected)
+                .await?
+            || self
+                .isolation_spent_inputs(receipt, tx.ys.clone())
+                .await?
+                .as_ref()
+                != Some(&receipt.input_ys)
+        {
+            return Ok(false);
+        }
+        receipt.failure = Some(crate::cashu::mixed::MANUAL_REVIEW.into());
+        self.save(receipt).await?;
+        warn!(
+            spent_inputs = receipt.input_ys.len(),
+            "GAS original member requires manual collection review"
+        );
+        Ok(true)
+    }
+
     /// Runs under the receive gate after an unresolved, error-free reconciliation.
     /// An old CDK Completed row cannot attest to what `/restore` returned.
     pub(super) async fn batch_quarantine_evidence(
@@ -144,7 +201,13 @@ impl CashuWallet {
                 .ok_or_else(|| anyhow!("recovery amount overflow"))?;
         }
         if expected_amount != net_amount
-            || !self.db.get_incomplete_sagas().await?.is_empty()
+            || !self
+                .gas_can_continue_with_sagas(
+                    batch,
+                    &self.db.get_incomplete_sagas().await?,
+                    Some(saga_id),
+                )
+                .await?
             || self.db.get_saga(&saga_id).await?.is_some()
             || !self.db.get_reserved_proofs(&saga_id).await?.is_empty()
         {

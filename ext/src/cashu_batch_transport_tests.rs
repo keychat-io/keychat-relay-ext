@@ -41,6 +41,37 @@ async fn assert_closed(mut stream: BufReader<TcpStream>) {
 }
 
 #[tokio::test]
+async fn swap_diagnostics_omit_mint_detail_and_status_controls_rejection() {
+    let client = BatchMintTransport::new(Duration::from_secs(1));
+    let url = Url::parse("http://127.0.0.1/v1/swap").unwrap();
+    let mint_error = |status| HttpError::Status {
+        status,
+        message: r#"{"code":10001,"detail":"private mint response"}"#.into(),
+    };
+    let ambiguous = client
+        .request::<(), _>(url.clone(), "swap", |_, _| async { Err(mint_error(502)) })
+        .await
+        .unwrap_err();
+    assert!(!is_swap_proof_rejection(&ambiguous));
+    let diagnostic = client.clone().take_diagnostic().unwrap();
+    assert_eq!(diagnostic.status, Some(502));
+    assert_eq!(diagnostic.cashu_code, Some(10001));
+    assert_eq!(diagnostic.operation, "swap");
+    assert_eq!(
+        ambiguous.to_string(),
+        "mint swap returned HTTP 502 (Cashu code 10001)"
+    );
+    assert!(client.take_diagnostic().is_none());
+
+    let rejected = client
+        .request::<(), _>(url, "swap", |_, _| async { Err(mint_error(400)) })
+        .await
+        .unwrap_err();
+    assert!(is_swap_proof_rejection(&rejected));
+    assert!(!rejected.to_string().contains("private mint response"));
+}
+
+#[tokio::test]
 async fn cancelled_post_and_timed_out_body_close_sockets_without_poisoning_next_request() {
     timeout(Duration::from_secs(5), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

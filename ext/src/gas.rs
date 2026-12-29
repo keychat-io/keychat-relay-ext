@@ -505,6 +505,10 @@ mod tests {
             .with_target(false)
             .with_writer(file.reopen().unwrap())
             .finish();
+        // With a single thread-local dispatcher, tracing 0.1 can cache the
+        // interest of a parallel test that first calls deny() without it.
+        // Keep both dispatchers registered so interest is checked per thread.
+        let _silent = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let _guard = tracing::subscriber::set_default(subscriber);
         let mut missing = request(1059, None);
         missing.ip_addr = Some("192.0.2.3".into());

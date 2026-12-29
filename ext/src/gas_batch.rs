@@ -8,6 +8,7 @@ use std::{
     ops::Bound::{Excluded, Unbounded},
     panic::AssertUnwindSafe,
 };
+use tokio::time::Instant;
 
 #[path = "gas_batch_health.rs"]
 mod health;
@@ -16,6 +17,10 @@ pub(super) use health::BatchHealth;
 #[path = "gas_quarantine.rs"]
 mod quarantine;
 pub(super) const QUARANTINE_NS: &str = "keychat-gas-quarantine-v1";
+
+#[path = "gas_batch_retry.rs"]
+mod retry;
+use retry::{RetryKey, RetrySchedule};
 
 type BucketKey = (String, String);
 
@@ -234,14 +239,13 @@ impl PendingQueue {
         }
     }
 
-    fn age_due(&self, at: u64, wait: u64) -> bool {
-        self.waiting
-            .first()
-            .is_some_and(|(oldest, _)| at.saturating_sub(*oldest) >= wait)
-    }
-
-    fn has_runnable(&self, at: u64, wait: u64) -> bool {
-        !self.runnable.is_empty() || self.age_due(at, wait)
+    fn has_runnable(&self, at: u64, wait: u64, eligible: impl Fn(&BucketKey) -> bool) -> bool {
+        self.runnable.iter().any(|(_, key)| eligible(key))
+            || self
+                .waiting
+                .iter()
+                .take_while(|(oldest, _)| at.saturating_sub(*oldest) >= wait)
+                .any(|(_, key)| eligible(key))
     }
 
     fn bucket_runnable(&self, key: &BucketKey) -> bool {
@@ -251,11 +255,22 @@ impl PendingQueue {
         )
     }
 
-    fn next_bucket(&mut self, at: u64, wait: u64) -> Option<BucketKey> {
+    fn next_bucket(
+        &mut self,
+        at: u64,
+        wait: u64,
+        eligible: impl Fn(&BucketKey) -> bool,
+    ) -> Option<BucketKey> {
         // Promote a due tail ahead of future turns for hot buckets. Promoting
         // one per tick bounds lock time even with many configured mint/units.
-        if self.age_due(at, wait) {
-            let (_, key) = self.waiting.pop_first().unwrap();
+        let due_tail = self
+            .waiting
+            .iter()
+            .take_while(|(oldest, _)| at.saturating_sub(*oldest) >= wait)
+            .find(|(_, key)| eligible(key))
+            .cloned();
+        if let Some((oldest, key)) = due_tail {
+            self.waiting.remove(&(oldest, key.clone()));
             self.ready_sequence += 1;
             self.buckets.get_mut(&key).unwrap().schedule = Some(BucketSchedule::Runnable {
                 order: self.ready_sequence,
@@ -263,7 +278,8 @@ impl PendingQueue {
             });
             self.runnable.insert((self.ready_sequence, key));
         }
-        let (_, key) = self.runnable.pop_first()?;
+        let (order, key) = self.runnable.iter().find(|(_, key)| eligible(key))?.clone();
+        self.runnable.remove(&(order, key.clone()));
         let bucket = self.buckets.get_mut(&key).unwrap();
         let aged = matches!(
             bucket.schedule,
@@ -315,6 +331,7 @@ pub(super) struct Registration {
     last_maintenance_at: Option<u64>,
     legacy: BTreeSet<String>,
     refresh: BTreeSet<BucketKey>,
+    retries: RetrySchedule,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -324,10 +341,59 @@ enum BatchTick {
     Retry,
 }
 
-fn next_key(keys: &BTreeSet<String>, previous: Option<&str>) -> Option<String> {
+#[derive(Default)]
+struct SagaWork {
+    active: bool,
+    may_start: bool,
+    batches: BTreeSet<String>,
+    legacy: BTreeSet<String>,
+}
+
+impl Registration {
+    fn next_batch(&self, work: &SagaWork, at: Instant) -> Option<String> {
+        next_key(&self.batches, self.last_batch.as_deref(), |id| {
+            (work.may_start || work.batches.contains(id))
+                && self.retries.ready(RetryKey::Batch(id), at)
+        })
+    }
+
+    fn after_tick(
+        &self,
+        config: &BatchConfig,
+        at: u64,
+        instant: Instant,
+        work: &SagaWork,
+    ) -> BatchTick {
+        if !self.ready {
+            return BatchTick::Retry;
+        }
+        let ready_bucket = work.may_start
+            && self
+                .pending
+                .has_runnable(at, config.max_wait_seconds, |bucket| {
+                    self.retries.ready(RetryKey::Bucket(bucket), instant)
+                });
+        if ready_bucket || self.next_batch(work, instant).is_some() {
+            BatchTick::Drain
+        } else if work.active || !self.batches.is_empty() {
+            BatchTick::Retry
+        } else {
+            BatchTick::Idle
+        }
+    }
+}
+
+fn next_key(
+    keys: &BTreeSet<String>,
+    previous: Option<&str>,
+    eligible: impl Fn(&str) -> bool,
+) -> Option<String> {
     previous
-        .and_then(|id| keys.range::<str, _>((Excluded(id), Unbounded)).next())
-        .or_else(|| keys.first())
+        .and_then(|id| {
+            keys.range::<str, _>((Excluded(id), Unbounded))
+                .find(|key| eligible(key))
+        })
+        .or_else(|| keys.iter().find(|key| eligible(key)))
         .cloned()
 }
 
@@ -407,7 +473,12 @@ impl CashuWallet {
                     pending.remove(member);
                 }
             }
-            if members.iter().any(|id| pending.receipts.contains_key(id)) {
+            if !is_quarantined
+                && (members.iter().any(|id| pending.receipts.contains_key(id))
+                    || (!r.paid
+                        && r.failure.is_none()
+                        && self.mixed_resolution_pending(&r).await?))
+            {
                 batches.insert(id);
             }
         }
@@ -444,6 +515,18 @@ impl CashuWallet {
         state.pending = pending;
         state.batches = batches;
         state.legacy = legacy;
+        state
+            .retries
+            .batches
+            .retain(|id, _| state.batches.contains(id));
+        state
+            .retries
+            .legacy
+            .retain(|id, _| state.legacy.contains(id));
+        state
+            .retries
+            .buckets
+            .retain(|bucket, _| state.pending.buckets.contains_key(bucket));
         if quarantined > state.quarantined {
             error!(quarantined, "gas batches require manual collection review");
         }
@@ -823,37 +906,34 @@ impl CashuWallet {
         Ok(id)
     }
 
-    pub(super) fn resolved_parent_transaction(&self, r: &Receipt, tx: &Transaction) -> bool {
-        tx.status == TransactionStatus::Failed
-            && r.batch_id.as_ref().is_some_and(|parent| {
-                tx.metadata.get("keychat_event") == Some(parent)
-                    && tx.metadata.get("keychat_scope") == Some(&self.scope)
-            })
-    }
-
     /// Only CDK's durable Failed + compensated operation authorizes fallback.
     /// A network error, spent response, or missing saga by itself never does.
     pub(super) async fn definitively_failed(&self, r: &Receipt) -> anyhow::Result<bool> {
         if r.paid || r.recovery_outputs.is_some() {
             return Ok(false);
         }
-        let txs = self.related_transactions(r).await?;
-        let matching: Vec<_> = txs
-            .iter()
-            .filter(|t| {
-                let mut ys: Vec<_> = t.ys.iter().map(ToString::to_string).collect();
-                ys.sort();
-                t.direction == TransactionDirection::Incoming
-                    && t.unit == r.unit
-                    && ys == r.input_ys
-                    && !self.resolved_parent_transaction(r, t)
-            })
-            .collect();
-        if matching.len() != 1 || matching[0].status != TransactionStatus::Failed {
+        let async_gas = r.members.is_some() || r.queued_at.is_some();
+        let matching = if async_gas {
+            self.gas_receive_transactions(r).await?
+        } else {
+            self.related_transactions(r)
+                .await?
+                .into_iter()
+                .filter(|tx| {
+                    let mut ys: Vec<_> = tx.ys.iter().map(ToString::to_string).collect();
+                    ys.sort();
+                    tx.direction == TransactionDirection::Incoming
+                        && tx.unit == r.unit
+                        && ys == r.input_ys
+                })
+                .collect()
+        };
+        let [tx] = matching.as_slice() else {
             return Ok(false);
-        }
-        let tx = matching[0];
-        if tx.metadata.get("keychat_event") != Some(&r.event)
+        };
+        if tx.status != TransactionStatus::Failed
+            || (async_gas && !self.bound_gas_transaction(r, tx))
+            || tx.metadata.get("keychat_event") != Some(&r.event)
             || tx.metadata.get("keychat_scope") != Some(&self.scope)
         {
             return Ok(false);
@@ -883,20 +963,21 @@ impl CashuWallet {
         let Some(error) = error.and_then(|e| e.downcast_ref::<cdk::Error>()) else {
             return Ok(false);
         };
-        if !error.is_definitive_failure()
-            || r.paid
+        // These errors come from checking the original proof or its spending
+        // conditions. Metadata and transport failures are retryable.
+        if !matches!(
+            error,
+            cdk::Error::NUT11(_) | cdk::Error::NUT12(_) | cdk::Error::PreimageNotProvided
+        ) || r.paid
             || r.recovery_outputs.is_some()
             || r.transaction_id.is_some()
-            || !self.db.get_incomplete_sagas().await?.is_empty()
+            || !self
+                .gas_can_continue_with_sagas(r, &self.db.get_incomplete_sagas().await?, None)
+                .await?
         {
             return Ok(false);
         }
-        if self
-            .related_transactions(r)
-            .await?
-            .iter()
-            .any(|t| !self.resolved_parent_transaction(r, t))
-        {
+        if !self.gas_receive_transactions(r).await?.is_empty() {
             return Ok(false);
         }
         let ys = r
@@ -938,30 +1019,40 @@ impl CashuWallet {
         Ok(state.pending.len())
     }
 
-    async fn settle_batch(&self, id: &str) -> anyhow::Result<()> {
-        let mut batch = self
-            .load(id)
-            .await?
-            .ok_or_else(|| anyhow!("missing batch"))?;
+    async fn resolve_mixed_for_scheduler(&self, receipt: &mut Receipt) -> anyhow::Result<bool> {
+        let result = self.resolve_mixed_receive(receipt).await;
+        if result.is_err() && self.mixed_resolution_pending(receipt).await.unwrap_or(true) {
+            // Child outcomes can be written only once the journal is durable.
+            self.registration.lock().await.ready = false;
+        }
+        result
+    }
+
+    async fn settle_batch(&self, mut batch: Receipt) -> anyhow::Result<()> {
+        let id = batch.event.clone();
         self.validate_batch(&batch).await?;
         if self.batch_is_quarantined(&batch).await? {
             return Ok(());
         }
-        if batch.failure.is_none() && !batch.paid {
+        let resolved_mixed = !batch.paid && self.resolve_mixed_for_scheduler(&mut batch).await?;
+        if !resolved_mixed && batch.failure.is_none() && !batch.paid {
             // Reconcile also starts a truly unstarted fixed original operation.
-            let result = self.reconcile(id).await;
+            let result = self.reconcile(&id).await;
             batch = self
-                .load(id)
+                .load(&id)
                 .await?
                 .ok_or_else(|| anyhow!("missing batch"))?;
-            if !batch.paid
+            let resolved_mixed =
+                !batch.paid && self.resolve_mixed_for_scheduler(&mut batch).await?;
+            if !resolved_mixed
+                && !batch.paid
                 && (self.definitively_failed(&batch).await?
                     || self.locally_rejected(&batch, result.as_ref().err()).await?)
             {
                 batch.failure =
                     Some("definitively rejected; collecting original members separately".into());
                 self.save(&batch).await?;
-            } else if !batch.paid {
+            } else if !resolved_mixed && !batch.paid {
                 ensure!(!result?, "reconciled batch receipt is still unpaid");
                 if let Some(record) = self.batch_quarantine_evidence(&batch).await? {
                     let mut state = self.registration.lock().await;
@@ -974,7 +1065,7 @@ impl CashuWallet {
                     for member in batch.members.as_ref().unwrap() {
                         state.pending.remove(member);
                     }
-                    state.batches.remove(id);
+                    state.batches.remove(&id);
                     state.quarantined += 1;
                     state.ready = true;
                     self.batch_health.set_pending(state.pending.len());
@@ -1017,25 +1108,38 @@ impl CashuWallet {
                 self.batch_health.set_pending(state.pending.len());
                 continue;
             }
-            let result = self.reconcile(id).await;
-            r = self
-                .load(id)
-                .await?
-                .ok_or_else(|| anyhow!("missing member"))?;
+            let result = if self.resolve_mixed_for_scheduler(&mut r).await? {
+                Ok(false)
+            } else {
+                let result = self.reconcile(id).await;
+                r = self
+                    .load(id)
+                    .await?
+                    .ok_or_else(|| anyhow!("missing member"))?;
+                if !r.paid && r.failure.is_none() {
+                    self.resolve_mixed_for_scheduler(&mut r).await?;
+                }
+                result
+            };
             if r.paid {
                 self.batch_health.collected();
             }
             if !r.paid
+                && r.failure.is_none()
                 && (self.definitively_failed(&r).await?
                     || self.locally_rejected(&r, result.as_ref().err()).await?)
             {
                 r.failure = Some("original payment definitively rejected".into());
                 self.save(&r).await?;
                 warn!(failed = 1, "gas accepted payment collection failed");
-            } else if !r.paid {
-                // An uncertain child operation must finish before another starts.
-                result?;
-                if !self.db.get_incomplete_sagas().await?.is_empty() {
+            } else if !r.paid && r.failure.is_none() {
+                ensure!(!result?, "reconciled child receipt is still unpaid");
+                let quarantined = self.quarantine_member_without_custody(&mut r).await;
+                if quarantined.is_err() && r.failure.is_some() {
+                    self.registration.lock().await.ready = false;
+                }
+                if !quarantined? {
+                    // Once started, retry this child on the manifest's next turn.
                     return Ok(());
                 }
             }
@@ -1109,9 +1213,9 @@ impl CashuWallet {
         Ok(members)
     }
 
-    /// A proof claim locates a saga's original receipt (or the child of its
-    /// manifest) directly. Still verify the whole proof set before selecting it.
-    async fn incomplete_batch_owner(
+    // An early saga can be durable before its transaction exists. Its claim
+    // and exact proof set can route it to recovery without authorizing new work.
+    async fn incomplete_recovery_owner(
         &self,
         saga: &cdk_common::wallet::WalletSaga,
     ) -> anyhow::Result<Option<(String, bool)>> {
@@ -1137,44 +1241,81 @@ impl CashuWallet {
         let Some(receipt) = self.load(std::str::from_utf8(&owner)?).await? else {
             return Ok(None);
         };
-        if let Some(parent) = receipt.batch_id {
+        if saga.mint_url != receipt.mint || saga.unit != receipt.unit {
+            return Ok(None);
+        }
+        if let Some(parent) = receipt.batch_id.as_ref() {
             let batch = self
-                .load(&parent)
+                .load(parent)
                 .await?
                 .ok_or_else(|| anyhow!("missing batch"))?;
-            if saga.mint_url == batch.mint
-                && saga.unit == batch.unit
-                && ys.iter().all(|y| batch.input_ys.binary_search(y).is_ok())
+            if batch.mint == receipt.mint
+                && batch.unit == receipt.unit
+                && (ys == batch.input_ys || (batch.failure.is_some() && ys == receipt.input_ys))
             {
-                return Ok(Some((parent, true)));
+                return Ok(Some((parent.clone(), true)));
             }
-        } else if receipt.queued_at.is_none()
-            && saga.mint_url == receipt.mint
-            && saga.unit == receipt.unit
-            && ys == receipt.input_ys
+        } else if receipt.queued_at.is_none() && receipt.members.is_none() && ys == receipt.input_ys
         {
             return Ok(Some((receipt.event, false)));
         }
         Ok(None)
     }
 
+    async fn saga_work(&self) -> anyhow::Result<SagaWork> {
+        let sagas = self.db.get_incomplete_sagas().await?;
+        let mut work = SagaWork {
+            active: !sagas.is_empty(),
+            may_start: sagas.len() < MAX_ACTIVE_GAS_RECEIVES,
+            ..SagaWork::default()
+        };
+        for saga in &sagas {
+            if let Some(owner) = self.gas_saga_owner(saga).await? {
+                work.batches.insert(owner.batch_id.unwrap_or(owner.event));
+            } else {
+                // Legacy and unknown operations retain the existing wallet barrier.
+                work.may_start = false;
+                match self.incomplete_recovery_owner(saga).await? {
+                    Some((id, true)) => {
+                        work.batches.insert(id);
+                    }
+                    Some((id, false)) => {
+                        work.legacy.insert(id);
+                    }
+                    None => {
+                        if self
+                            .batch_health
+                            .warn_retry(health::RetryWarning::UnownedSaga)
+                        {
+                            warn!("gas collection constrained by an unowned wallet operation");
+                        }
+                    }
+                }
+            }
+        }
+        Ok(work)
+    }
+
     /// One pass materializes at most one new manifest and does all mint work
-    /// outside the admission lock. A successful pass can request another turn.
-    async fn batch_tick(&self, config: &BatchConfig, at: u64) -> anyhow::Result<BatchTick> {
+    /// outside the admission lock. Backoff starts when the attempt finishes.
+    async fn settlement_tick(
+        &self,
+        config: &BatchConfig,
+        at: u64,
+        clock: impl Fn() -> Instant,
+    ) -> anyhow::Result<BatchTick> {
         let _gate = self.gate.lock().await;
-        let (refresh, legacy) = {
+        let (refresh, maintenance_due) = {
             let mut state = self.registration.lock().await;
             state.pending.configure(config);
             if !state.ready {
                 self.rebuild_registration(&mut state).await?;
             }
             if state.last_maintenance_at == Some(at) {
-                (BTreeSet::new(), None)
+                (BTreeSet::new(), false)
             } else {
                 state.last_maintenance_at = Some(at);
-                let legacy = next_key(&state.legacy, state.last_legacy.as_deref());
-                state.last_legacy = legacy.clone();
-                (std::mem::take(&mut state.refresh), legacy)
+                (std::mem::take(&mut state.refresh), true)
             }
         };
         self.batch_health.progressed();
@@ -1187,92 +1328,150 @@ impl CashuWallet {
             }
         }
 
-        let sagas = self.db.get_incomplete_sagas().await?;
-        if sagas.is_empty() {
-            if let Some(id) = legacy {
-                if self.reconcile(&id).await.unwrap_or(false) {
-                    self.registration.lock().await.legacy.remove(&id);
-                }
-                if !self.db.get_incomplete_sagas().await?.is_empty() {
-                    return Ok(BatchTick::Retry);
+        let mut work = self.saga_work().await?;
+        let legacy = {
+            let mut state = self.registration.lock().await;
+            let legacy = next_key(&state.legacy, state.last_legacy.as_deref(), |id| {
+                ((!work.active && maintenance_due) || work.legacy.contains(id))
+                    && state.retries.ready(RetryKey::Legacy(id), clock())
+            });
+            if legacy.is_some() {
+                state.last_legacy.clone_from(&legacy);
+            }
+            legacy
+        };
+        if let Some(id) = legacy {
+            let collected = self.reconcile(&id).await.unwrap_or(false);
+            let mut state = self.registration.lock().await;
+            let key = RetryKey::Legacy(&id);
+            if collected {
+                state.legacy.remove(&id);
+                state.retries.remove(key);
+            } else {
+                let retry = state.retries.defer(key, clock());
+                if self.batch_health.warn_retry(health::RetryWarning::Legacy) {
+                    warn!(
+                        attempts = retry.attempts,
+                        retry_in_seconds = retry.delay.as_secs(),
+                        "gas legacy receipt reconciliation unresolved"
+                    );
                 }
             }
+            drop(state);
+            work = self.saga_work().await?;
         }
-        // Prior uncertain operation first, including a fallback child. Do not
-        // add new manifests or attempt unrelated swaps while a saga is pending.
-        let (id, created) = if sagas.is_empty() {
+
+        let id = {
             let mut state = self.registration.lock().await;
             if !state.ready {
                 self.rebuild_registration(&mut state).await?;
             }
-            if (state.prefer_existing || !state.pending.has_runnable(at, config.max_wait_seconds))
-                && !state.batches.is_empty()
-            {
-                let id = next_key(&state.batches, state.last_batch.as_deref()).unwrap();
+            let instant = clock();
+            let existing = state.next_batch(&work, instant);
+            let new_bucket = if !work.may_start || (state.prefer_existing && existing.is_some()) {
+                None
+            } else {
+                let Registration {
+                    pending, retries, ..
+                } = &mut *state;
+                pending.next_bucket(at, config.max_wait_seconds, |bucket| {
+                    retries.ready(RetryKey::Bucket(bucket), instant)
+                })
+            };
+            if let Some(bucket) = new_bucket {
+                let members = self.select_members(&state.pending, &bucket, config.size);
+                let built = match members {
+                    Ok(members) => self.make_batch(&mut state, members).await,
+                    Err(error) => Err(error),
+                };
+                let key = RetryKey::Bucket(&bucket);
+                match built {
+                    Ok(id) => {
+                        state.retries.remove(key);
+                        state.prefer_existing = true;
+                        id
+                    }
+                    Err(_) => {
+                        let retry = state.retries.defer(key, clock());
+                        if self
+                            .batch_health
+                            .warn_retry(health::RetryWarning::Assignment)
+                        {
+                            let mint_bucket = hash(&[bucket.0.as_bytes()]);
+                            warn!(mint_bucket = %&mint_bucket[..12], unit = %bucket.1, attempts = retry.attempts, retry_in_seconds = retry.delay.as_secs(), "gas batch assignment unresolved");
+                        }
+                        return Ok(state.after_tick(config, at, clock(), &work));
+                    }
+                }
+            } else if let Some(id) = existing {
                 state.last_batch = Some(id.clone());
                 state.prefer_existing = false;
-                (id, false)
+                id
             } else {
-                let Some(bucket) = state.pending.next_bucket(at, config.max_wait_seconds) else {
-                    return Ok(BatchTick::Idle);
-                };
-                let members = self.select_members(&state.pending, &bucket, config.size)?;
-                let id = self.make_batch(&mut state, members).await?;
-                state.prefer_existing = true;
-                (id, true)
+                return Ok(state.after_tick(config, at, clock(), &work));
             }
-        } else {
-            let mut active = None;
-            for saga in &sagas {
-                let Some((id, is_batch)) = self.incomplete_batch_owner(saga).await? else {
-                    continue;
-                };
-                if is_batch {
-                    if self.registration.lock().await.batches.contains(&id) {
-                        active = Some(id);
-                        break;
-                    }
-                } else if self.reconcile(&id).await.unwrap_or(false) {
-                    let mut state = self.registration.lock().await;
-                    state.legacy.remove(&id);
-                    return Ok(
-                        if state.pending.has_runnable(at, config.max_wait_seconds)
-                            || !state.batches.is_empty()
-                        {
-                            BatchTick::Drain
-                        } else {
-                            BatchTick::Idle
-                        },
-                    );
-                } else {
-                    return Ok(BatchTick::Retry);
-                }
-            }
-            let Some(id) = active else {
-                return Ok(BatchTick::Retry);
-            };
-            (id, false)
         };
 
+        self.attempt_batch(config, at, &clock, &work, id).await
+    }
+
+    async fn attempt_batch(
+        &self,
+        config: &BatchConfig,
+        at: u64,
+        clock: &impl Fn() -> Instant,
+        work: &SagaWork,
+        id: String,
+    ) -> anyhow::Result<BatchTick> {
         self.batch_health.progressed();
-        if self.settle_batch(&id).await.is_err() && self.batch_health.warn_retry() {
-            warn!("gas batch collection unresolved");
-        }
-        if !self.db.get_incomplete_sagas().await?.is_empty() {
-            return Ok(BatchTick::Retry);
-        }
-        let state = self.registration.lock().await;
-        let collected = !state.batches.contains(&id);
-        let runnable = state.pending.has_runnable(at, config.max_wait_seconds);
-        // Let another bucket run after an unresolved old manifest. A newly
-        // unresolved manifest or a lone old manifest waits for the normal tick.
-        Ok(if !state.ready || (!collected && (created || !runnable)) {
-            BatchTick::Retry
-        } else if runnable || !state.batches.is_empty() {
-            BatchTick::Drain
+        let (result, mint_error) = match self.load(&id).await {
+            Ok(Some(batch)) => {
+                let transport = self.batch_mint_transport(&batch.mint, &batch.unit);
+                if let Some(transport) = transport {
+                    transport.take_diagnostic();
+                }
+                let result = self.settle_batch(batch).await;
+                let mint_error = transport.and_then(|transport| transport.take_diagnostic());
+                (result, mint_error)
+            }
+            Ok(None) => (Err(anyhow!("missing batch")), None),
+            Err(error) => (Err(error), None),
+        };
+        let mut state = self.registration.lock().await;
+        let key = RetryKey::Batch(&id);
+        if state.batches.contains(&id) {
+            let retry = state.retries.defer(key, clock());
+            if self.batch_health.warn_retry(health::RetryWarning::Batch) {
+                let batch_ref = id
+                    .strip_prefix("gas_batch_")
+                    .and_then(|id| id.get(..12))
+                    .unwrap_or("invalid");
+                let reason = if mint_error.is_some() {
+                    "mint_request"
+                } else if result.is_err() {
+                    "reconciliation_error"
+                } else {
+                    "unresolved_receive"
+                };
+                warn!(batch_ref, attempts = retry.attempts, retry_in_seconds = retry.delay.as_secs(), reason, mint_error = ?mint_error, "gas batch collection unresolved");
+            }
         } else {
-            BatchTick::Idle
-        })
+            state.retries.remove(key);
+        }
+        if !state.ready || !work.batches.contains(&id) {
+            return Ok(state.after_tick(config, at, clock(), work));
+        }
+        drop(state);
+        let updated_work = self.saga_work().await?;
+        let state = self.registration.lock().await;
+        Ok(state.after_tick(config, at, clock(), &updated_work))
+    }
+
+    #[cfg(test)]
+    async fn batch_tick(&self, config: &BatchConfig, at: u64) -> anyhow::Result<BatchTick> {
+        static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let instant = *ORIGIN.get_or_init(Instant::now) + Duration::from_secs(at);
+        self.settlement_tick(config, at, || instant).await
     }
 
     pub fn start_batch_worker(
@@ -1301,13 +1500,13 @@ impl CashuWallet {
                             .extend(this.wallets.keys().cloned());
                         prewarm = false;
                     }
-                    this.batch_tick(&config, now()).await
+                    this.settlement_tick(&config, now(), Instant::now).await
                 };
                 let result = AssertUnwindSafe(run).catch_unwind().await;
                 let tick = match result {
                     Ok(Ok(tick)) => tick,
                     Ok(Err(_)) => {
-                        if health.warn_retry() {
+                        if health.warn_retry(health::RetryWarning::Scheduler) {
                             warn!("gas batch scheduler requires retry");
                         }
                         BatchTick::Retry
@@ -1331,8 +1530,7 @@ impl CashuWallet {
                 }
                 match tick {
                     BatchTick::Drain => tokio::task::yield_now().await,
-                    BatchTick::Retry => tokio::time::sleep(Duration::from_secs(1)).await,
-                    BatchTick::Idle => {
+                    BatchTick::Idle | BatchTick::Retry => {
                         tokio::select! {
                             _ = this.batch_wake.notified() => {},
                             _ = tokio::time::sleep(Duration::from_secs(1)) => {},
@@ -1351,3 +1549,7 @@ mod tests;
 #[cfg(test)]
 #[path = "gas_quarantine_tests.rs"]
 mod quarantine_tests;
+
+#[cfg(test)]
+#[path = "gas_mixed_tests.rs"]
+mod mixed_tests;

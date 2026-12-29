@@ -22,8 +22,18 @@ struct Status {
     pending: usize,
     collecting: Option<Watch>,
     attempt: Option<Watch>,
-    last_retry_warning: Option<Instant>,
+    last_retry_warnings: [Option<Instant>; RetryWarning::Count as usize],
     last_panic_warning: Option<Instant>,
+}
+
+#[repr(usize)]
+pub(super) enum RetryWarning {
+    Batch,
+    Assignment,
+    Legacy,
+    UnownedSaga,
+    Scheduler,
+    Count,
 }
 
 struct Watch {
@@ -130,9 +140,9 @@ impl BatchHealth {
         self.status.lock().attempt = None;
     }
 
-    pub(super) fn warn_retry(&self) -> bool {
+    pub(super) fn warn_retry(&self, reason: RetryWarning) -> bool {
         warning_due(
-            &mut self.status.lock().last_retry_warning,
+            &mut self.status.lock().last_retry_warnings[reason as usize],
             Instant::now(),
             RETRY_WARNING_INTERVAL,
         )

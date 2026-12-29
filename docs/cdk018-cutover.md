@@ -81,8 +81,8 @@ untrusted-mint transfer options do not add trusted mints or initiate transfers.
 
 The following synchronous receipt/collection rules remain the SAS behavior and
 the gas compatibility mode when batching is omitted or disabled. Gas's enabled
-batch mode preserves these recovery guards but admits before collection as
-described in [the batch design](gas-batch-admission.md).
+batch mode admits before collection. Its scoped recovery and mixed-input
+rules are described in [the batch design](gas-batch-admission.md).
 
 1. Validate the event ID and configured paid kind. Free kinds do not consume an
    attached token. Disabled gas denies paid kinds. allow_free is rejected by gas;
@@ -160,6 +160,10 @@ accepted/reserved, and can precede collection. With batching omitted/disabled,
 new events still require collected payment. A previously admitted event keeps
 its permit even if GAS later sets aside its batch for manual review. A review
 record preserves the unpaid status and proof claims in the same database.
+For GAS batch work, the worker may leave up to four identified, disjoint
+receives outstanding. It recovers one selected receive at a time. An incomplete
+operation with no reliable owner still blocks new work. The isolation journal
+in `keychat-gas-receive-isolation-v1` must be backed up with the wallet.
 See [missing wallet outputs](gas-batch-admission.md#missing-wallet-outputs)
 for the evidence required to release queue capacity. Neither mode proves
 relay storage or provides a cross-service atomic commit or refund. Do not roll a

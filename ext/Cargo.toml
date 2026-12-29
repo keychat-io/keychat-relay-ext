@@ -19,6 +19,7 @@ path = "src/sas.rs"
 tonic-build = {version = "0.10", features = ["prost"]}
 
 [dependencies]
+uuid = "1"
 cdk = { version = "=0.18.0", default-features = false, features = ["wallet"] }
 cdk-common = { version = "=0.18.0", default-features = false, features = ["wallet"] }
 cdk-sqlite = { version = "=0.18.0", default-features = false, features = ["wallet"] }
@@ -61,4 +62,3 @@ tracing.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
-uuid = "1"

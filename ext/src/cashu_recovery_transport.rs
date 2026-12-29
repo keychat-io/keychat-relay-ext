@@ -1,8 +1,8 @@
 //! Guard every checkstate response used during CDK recovery, including a state
 //! change between the admission preflight and CDK's own replay/check/restore.
+use super::batch_transport::is_swap_proof_rejection;
 use cdk::wallet::HttpTransport;
 use cdk_common::{
-    error::ErrorResponse,
     nuts::{
         nut22::AuthToken, CheckStateRequest, CheckStateResponse, RestoreRequest, RestoreResponse,
         State,
@@ -23,24 +23,17 @@ use url::Url;
 pub(super) struct RecoveryTransport<T> {
     inner: T,
     batch_replay_rejected: Option<Arc<AtomicBool>>,
+    initial_all_unspent: bool,
 }
 
 impl<T> RecoveryTransport<T> {
-    pub(super) fn batch(inner: T) -> Self {
+    pub(super) fn batch(inner: T, initial_all_unspent: bool) -> Self {
         Self {
             inner,
             batch_replay_rejected: Some(Arc::default()),
+            initial_all_unspent,
         }
     }
-}
-
-fn definitive_swap_rejection(error: &HttpError) -> bool {
-    let HttpError::Status { status, message } = error else {
-        return false;
-    };
-    (400..500).contains(status)
-        && serde_json::from_str::<ErrorResponse>(message)
-            .is_ok_and(|response| cdk::Error::from(response).is_definitive_failure())
 }
 
 fn valid_restore(request: &RestoreRequest, response: &RestoreResponse) -> bool {
@@ -106,7 +99,7 @@ impl<T: HttpTransport> HttpTransport for RecoveryTransport<T> {
         if let Some(rejected) = &self.batch_replay_rejected {
             if url.path().ends_with("/v1/swap") {
                 let result = self.inner.http_post(url, auth, payload).await;
-                let definitive = result.as_ref().is_err_and(definitive_swap_rejection);
+                let definitive = result.as_ref().is_err_and(is_swap_proof_rejection);
                 rejected.store(definitive, Ordering::Relaxed);
                 return result;
             }
@@ -152,7 +145,7 @@ impl<T: HttpTransport> HttpTransport for RecoveryTransport<T> {
         let may_compensate = self
             .batch_replay_rejected
             .as_ref()
-            .is_none_or(|rejected| rejected.load(Ordering::Relaxed));
+            .is_none_or(|rejected| self.initial_all_unspent && rejected.load(Ordering::Relaxed));
         if expected.is_empty() || actual != expected || !(spent || (unspent && may_compensate)) {
             return Err(HttpError::Other(
                 "recovery proof state is unresolved".into(),

@@ -2,6 +2,7 @@ use super::*;
 use axum::{
     extract::State,
     http::StatusCode,
+    response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
@@ -23,6 +24,9 @@ pub(crate) struct TestMint {
     keys: BTreeMap<Amount, SecretKey>,
     spent: Mutex<HashSet<String>>,
     outputs: Mutex<HashMap<String, (BlindedMessage, BlindSignature)>>,
+    pending_checkstate: parking_lot::Mutex<HashSet<String>>,
+    pub(super) matching_pending_checks: AtomicUsize,
+    swap_reply: parking_lot::Mutex<Option<(u16, &'static str)>>,
     pub(super) swaps: AtomicUsize,
     pub(crate) requests: AtomicUsize,
     pub(crate) release_swap: tokio::sync::Notify,
@@ -48,6 +52,9 @@ impl TestMint {
             keys,
             spent: Mutex::new(HashSet::new()),
             outputs: Mutex::new(HashMap::new()),
+            pending_checkstate: parking_lot::Mutex::default(),
+            matching_pending_checks: AtomicUsize::new(0),
+            swap_reply: parking_lot::Mutex::new(None),
             swaps: AtomicUsize::new(0),
             requests: AtomicUsize::new(0),
             release_swap: tokio::sync::Notify::new(),
@@ -69,6 +76,18 @@ impl TestMint {
             self.keyset.unit.clone(),
         )
         .to_string()
+    }
+
+    pub(crate) fn set_swap_reply(&self, status: u16, body: &'static str) {
+        *self.swap_reply.lock() = Some((status, body));
+    }
+
+    pub(crate) fn clear_swap_reply(&self) {
+        *self.swap_reply.lock() = None;
+    }
+
+    pub(super) fn set_pending_checkstate(&self, ys: impl IntoIterator<Item = String>) {
+        *self.pending_checkstate.lock() = ys.into_iter().collect();
     }
 }
 async fn info(State(m): State<Arc<TestMint>>) -> Json<Value> {
@@ -93,9 +112,12 @@ async fn keysets(State(m): State<Arc<TestMint>>) -> Json<Value> {
 async fn swap(
     State(m): State<Arc<TestMint>>,
     Json(req): Json<SwapRequest>,
-) -> (StatusCode, Json<Value>) {
+) -> axum::response::Response {
     let mode = m.mode.load(Ordering::SeqCst);
     m.requests.fetch_add(1, Ordering::SeqCst);
+    if let Some((status, body)) = *m.swap_reply.lock() {
+        return (StatusCode::from_u16(status).unwrap(), body).into_response();
+    }
     if mode == 8 {
         m.release_swap.notified().await;
     }
@@ -109,7 +131,8 @@ async fn swap(
         return (
             status,
             Json(json!({"code":11007,"detail":"duplicate inputs"})),
-        );
+        )
+            .into_response();
     }
     let mut spent = m.spent.lock().await;
     let ys = canonical_ys(req.inputs()).unwrap();
@@ -119,14 +142,16 @@ async fn swap(
             Json(
                 json!({"code":if mode == 4 || mode == 7 {11002} else {11001},"detail":if mode == 4 { "proofs already pending" } else { "Token already spent" }}),
             ),
-        );
+        )
+            .into_response();
     }
     for p in req.inputs() {
         if cdk::dhke::sign_message(&m.keys[&p.amount], &p.y().unwrap()).unwrap() != p.c {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({"code":10001,"detail":"Token not verified"})),
-            );
+            )
+                .into_response();
         }
     }
     let input: u64 = req.inputs().total_amount().unwrap().into();
@@ -155,7 +180,8 @@ async fn swap(
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"code":99999,"detail":"simulated lost response"})),
-        );
+        )
+            .into_response();
     }
     if mode == 5 {
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -163,7 +189,7 @@ async fn swap(
     if mode == 12 {
         std::future::pending::<()>().await;
     }
-    (StatusCode::OK, Json(json!({"signatures":signatures})))
+    (StatusCode::OK, Json(json!({"signatures":signatures}))).into_response()
 }
 async fn restore(State(m): State<Arc<TestMint>>, Json(req): Json<Value>) -> Json<Value> {
     let mode = m.mode.load(Ordering::SeqCst);
@@ -174,6 +200,19 @@ async fn restore(State(m): State<Arc<TestMint>>, Json(req): Json<Value>) -> Json
         std::future::pending::<()>().await;
     }
     let outputs: Vec<BlindedMessage> = serde_json::from_value(req["outputs"].clone()).unwrap();
+    if mode == 17 {
+        return Json(json!({"outputs":[]}));
+    }
+    if mode == 16 {
+        let output = &outputs[0];
+        let signature = BlindSignature {
+            amount: output.amount,
+            keyset_id: output.keyset_id,
+            c: cdk::dhke::sign_message(&m.keys[&output.amount], &output.blinded_secret).unwrap(),
+            dleq: None,
+        };
+        return Json(json!({"outputs":[output],"signatures":[signature]}));
+    }
     let stored = m.outputs.lock().await;
     let mut pairs: Vec<_> = outputs
         .iter()
@@ -203,10 +242,15 @@ async fn checkstate(
         );
     }
     let spent = m.spent.lock().await;
+    let pending = m.pending_checkstate.lock();
+    let ys = req["Ys"].as_array().unwrap();
+    if ys.iter().any(|y| pending.contains(y.as_str().unwrap())) {
+        m.matching_pending_checks.fetch_add(1, Ordering::SeqCst);
+    }
     (
         StatusCode::OK,
         Json(
-            json!({"states":req["Ys"].as_array().unwrap().iter().map(|y| json!({"Y":y,"state":if mode==4 || (mode==7 && call>0) {"PENDING"} else if spent.contains(y.as_str().unwrap()) {"SPENT"} else {"UNSPENT"}})).collect::<Vec<_>>()}),
+            json!({"states":ys.iter().map(|y| json!({"Y":y,"state":if mode==4 || (mode==7 && call>0) || pending.contains(y.as_str().unwrap()) {"PENDING"} else if spent.contains(y.as_str().unwrap()) {"SPENT"} else {"UNSPENT"}})).collect::<Vec<_>>()}),
         ),
     )
 }
@@ -449,6 +493,134 @@ async fn transient_swap_status_keeps_original_pending_until_mint_is_ready() {
     assert!(w.db.get_incomplete_sagas().await.unwrap().is_empty());
     assert_eq!(m.requests.load(Ordering::SeqCst), 5);
     assert_eq!(m.swaps.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn proxy_and_operational_swap_errors_preserve_the_original_transaction() {
+    let responses = [
+        (403, "<html>proxy failure</html>"),
+        (422, "temporary error"),
+        (422, r#"{"code":10001,"detail":"nonstandard status"}"#),
+        (429, "upstream rate limit"),
+        (502, "<html>bad gateway</html>"),
+        (503, r#"{"code":10001,"detail":"service unavailable"}"#),
+        (400, r#"{"code":12001,"detail":"old keyset unavailable"}"#),
+        (400, r#"{"code":20003,"detail":"mint maintenance"}"#),
+        (400, r#"{"code":99999,"detail":"unrecognized"}"#),
+        (400, r#"{"code":"10001","detail":"invalid error body"}"#),
+    ];
+    for (status, body) in responses {
+        let (w, mint, url, dir, server) = fixture_batch(CurrencyUnit::Sat, 0).await;
+        mint.set_swap_reply(status, body);
+        let error = w
+            .pay("event".into(), parse(&mint.token(&url, 1)), 1, 3000)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(&format!("HTTP {status}")));
+        assert!(!error.to_string().contains(body));
+        let receipt = w.load("event").await.unwrap().unwrap();
+        let original = w.matching_transaction(&receipt).await.unwrap().unwrap();
+        assert_eq!(original.status, TransactionStatus::Pending);
+        drop(w);
+
+        let reopened = reopen_batch(&dir, &url, CurrencyUnit::Sat).await;
+        for _ in 0..2 {
+            assert_eq!(
+                reopened.status("event".into(), 3000).await.unwrap(),
+                Some(false)
+            );
+            let transaction = reopened
+                .matching_transaction(&receipt)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(transaction.id(), original.id());
+            assert_eq!(transaction.status, TransactionStatus::Pending);
+            let [saga] = reopened
+                .db
+                .get_incomplete_sagas()
+                .await
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert_eq!(Some(saga.id), original.saga_id);
+        }
+        assert_eq!(mint.requests.load(Ordering::SeqCst), 3);
+        assert_eq!(mint.swaps.load(Ordering::SeqCst), 0);
+
+        mint.clear_swap_reply();
+        assert_eq!(
+            reopened.status("event".into(), 3000).await.unwrap(),
+            Some(true)
+        );
+        let transaction = reopened
+            .matching_transaction(&receipt)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(transaction.id(), original.id());
+        assert_eq!(transaction.status, TransactionStatus::Completed);
+        assert_eq!(mint.requests.load(Ordering::SeqCst), 4);
+        assert_eq!(mint.swaps.load(Ordering::SeqCst), 1);
+        assert!(reopened.db.get_incomplete_sagas().await.unwrap().is_empty());
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn typed_replay_rejection_compensates_an_unspent_original_after_503() {
+    let (w, mint, url, _dir, server) = fixture_batch(CurrencyUnit::Sat, 0).await;
+    mint.set_swap_reply(503, "temporary error");
+    assert!(w
+        .pay("event".into(), parse(&mint.token(&url, 1)), 1, 3000)
+        .await
+        .is_err());
+    let receipt = w.load("event").await.unwrap().unwrap();
+    let original = w.matching_transaction(&receipt).await.unwrap().unwrap();
+    assert_eq!(original.status, TransactionStatus::Pending);
+
+    mint.set_swap_reply(400, r#"{"code":10001,"detail":"invalid input proof"}"#);
+    assert_eq!(w.status("event".into(), 3000).await.unwrap(), Some(false));
+    let transaction = w.db.get_transaction(original.id()).await.unwrap().unwrap();
+    assert_eq!(transaction.id(), original.id());
+    assert_eq!(transaction.status, TransactionStatus::Failed);
+    assert!(w.db.get_incomplete_sagas().await.unwrap().is_empty());
+    assert_eq!(mint.requests.load(Ordering::SeqCst), 2);
+    assert_eq!(mint.swaps.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn spent_original_with_lost_response_restores_while_replay_hits_proxy_error() {
+    let (w, mint, url, dir, server) = fixture_batch(CurrencyUnit::Sat, 0).await;
+    mint.mode.store(1, Ordering::SeqCst);
+    assert!(w
+        .pay("event".into(), parse(&mint.token(&url, 1)), 1, 3000)
+        .await
+        .is_err());
+    let receipt = w.load("event").await.unwrap().unwrap();
+    let original = w.matching_transaction(&receipt).await.unwrap().unwrap();
+    assert_eq!(original.status, TransactionStatus::Pending);
+    assert_eq!(mint.swaps.load(Ordering::SeqCst), 1);
+    drop(w);
+
+    mint.set_swap_reply(502, "<html>bad gateway</html>");
+    let reopened = reopen_batch(&dir, &url, CurrencyUnit::Sat).await;
+    assert_eq!(
+        reopened.status("event".into(), 3000).await.unwrap(),
+        Some(true)
+    );
+    let transaction = reopened
+        .matching_transaction(&receipt)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(transaction.id(), original.id());
+    assert_eq!(transaction.status, TransactionStatus::Completed);
+    assert_eq!(mint.requests.load(Ordering::SeqCst), 2);
+    assert_eq!(mint.swaps.load(Ordering::SeqCst), 1);
+    assert!(reopened.db.get_incomplete_sagas().await.unwrap().is_empty());
     server.abort();
 }
 

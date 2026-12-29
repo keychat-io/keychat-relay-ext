@@ -38,6 +38,11 @@ pub enum CrashPoint {
     AfterAssignment,
     BeforeMemberPaid,
     AfterQuarantine,
+    AfterIsolationJournal,
+    AfterIsolationFailed,
+    AfterIsolationInputs,
+    AfterIsolationSagaDelete,
+    AfterIsolationMemberReview,
 }
 pub struct FaultDatabase {
     inner: DynDatabase,
@@ -153,8 +158,11 @@ impl WalletDatabase<Error> for FaultDatabase {
         removed_ys: Vec<PublicKey>,
     ) -> Result<(), Error> {
         let outputs = !removed_ys.is_empty() && added.iter().any(|p| p.state == State::Unspent);
+        let compensation = !removed_ys.is_empty() && added.is_empty();
         self.inner.update_proofs(added, removed_ys).await?;
-        if outputs && self.hit(CrashPoint::AfterOutputs) {
+        if (outputs && self.hit(CrashPoint::AfterOutputs))
+            || (compensation && self.hit(CrashPoint::AfterIsolationInputs))
+        {
             return Err(Self::crash());
         }
         Ok(())
@@ -165,12 +173,14 @@ impl WalletDatabase<Error> for FaultDatabase {
     async fn add_transaction(&self, transaction: Transaction) -> Result<(), Error> {
         let pending = transaction.status == TransactionStatus::Pending;
         let completed = transaction.status == TransactionStatus::Completed;
+        let failed = transaction.status == TransactionStatus::Failed;
         if pending && self.hit(CrashPoint::BeforePendingTx) {
             return Err(Self::crash());
         }
         self.inner.add_transaction(transaction).await?;
         if (pending && self.hit(CrashPoint::AfterPendingTx))
             || (completed && self.hit(CrashPoint::AfterCompletedTx))
+            || (failed && self.hit(CrashPoint::AfterIsolationFailed))
         {
             return Err(Self::crash());
         }
@@ -246,7 +256,11 @@ impl WalletDatabase<Error> for FaultDatabase {
         self.inner.update_saga(saga).await
     }
     async fn delete_saga(&self, id: &uuid::Uuid) -> Result<(), Error> {
-        self.inner.delete_saga(id).await
+        self.inner.delete_saga(id).await?;
+        if self.hit(CrashPoint::AfterIsolationSagaDelete) {
+            return Err(Self::crash());
+        }
+        Ok(())
     }
     async fn get_incomplete_sagas(&self) -> Result<Vec<wallet::WalletSaga>, Error> {
         self.inner.get_incomplete_sagas().await
@@ -326,7 +340,10 @@ impl WalletDatabase<Error> for FaultDatabase {
         self.inner
             .kv_write(primary_namespace, secondary_namespace, key, value)
             .await?;
-        if primary_namespace == super::batch::QUARANTINE_NS && self.hit(CrashPoint::AfterQuarantine)
+        if (primary_namespace == super::batch::QUARANTINE_NS
+            && self.hit(CrashPoint::AfterQuarantine))
+            || (primary_namespace == super::mixed::RESOLUTION_NS
+                && self.hit(CrashPoint::AfterIsolationJournal))
         {
             return Err(Self::crash());
         }
@@ -334,6 +351,8 @@ impl WalletDatabase<Error> for FaultDatabase {
             let receipt: super::Receipt = serde_json::from_slice(value)?;
             if (receipt.members.is_some() && self.hit(CrashPoint::AfterManifest))
                 || (receipt.batch_id.is_some() && self.hit(CrashPoint::AfterAssignment))
+                || (receipt.failure.as_deref() == Some(super::mixed::MANUAL_REVIEW)
+                    && self.hit(CrashPoint::AfterIsolationMemberReview))
             {
                 return Err(Self::crash());
             }

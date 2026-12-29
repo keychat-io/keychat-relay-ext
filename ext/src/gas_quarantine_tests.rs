@@ -101,7 +101,7 @@ async fn legacy_spent_stamp_batch_quarantine_survives_commit_error_and_restart()
         .unwrap();
 
     mint.mode.store(6, Ordering::SeqCst); // mint checkstate temporarily unavailable
-    gas.batch_tick(&cfg, 3).await.unwrap();
+    gas.batch_tick(&cfg, 4).await.unwrap();
     assert!(!gas.batch_is_quarantined(&batch).await.unwrap());
     mint.mode.store(0, Ordering::SeqCst);
 
@@ -114,7 +114,7 @@ async fn legacy_spent_stamp_batch_quarantine_survives_commit_error_and_restart()
     .unwrap();
     let partial_y = partial.y;
     gas.db.update_proofs(vec![partial], vec![]).await.unwrap();
-    gas.batch_tick(&cfg, 4).await.unwrap();
+    gas.batch_tick(&cfg, 8).await.unwrap();
     assert!(!gas.batch_is_quarantined(&batch).await.unwrap());
     gas.db.update_proofs(vec![], vec![partial_y]).await.unwrap();
 
@@ -143,7 +143,7 @@ async fn legacy_spent_stamp_batch_quarantine_survives_commit_error_and_restart()
     assert_eq!(mint.requests.load(Ordering::SeqCst), 2);
 
     let fault = inject_database(&mut gas, &url, unit.clone(), CrashPoint::AfterQuarantine);
-    assert_eq!(gas.batch_tick(&cfg, 5).await.unwrap(), BatchTick::Retry);
+    assert_eq!(gas.batch_tick(&cfg, 16).await.unwrap(), BatchTick::Retry);
     assert!(fault.fired.load(Ordering::SeqCst));
     assert!(!gas.registration.lock().await.ready);
     assert!(gas.batch_is_quarantined(&batch).await.unwrap());
@@ -169,7 +169,7 @@ async fn legacy_spent_stamp_batch_quarantine_survives_commit_error_and_restart()
     )
     .await
     .unwrap();
-    gas.batch_tick(&cfg, 6).await.unwrap();
+    gas.batch_tick(&cfg, 17).await.unwrap();
     assert!(gas.load(&event(3)).await.unwrap().unwrap().paid);
     assert_eq!(mint.requests.load(Ordering::SeqCst), 3);
 
@@ -259,7 +259,7 @@ async fn receive_with_lost_response_quarantines_only_after_consistent_empty_rest
     assert_eq!(gas.registration.lock().await.pending.len(), 2);
 
     mint.mode.store(3, Ordering::SeqCst); // consistent empty restore
-    assert_eq!(gas.batch_tick(&cfg, 3).await.unwrap(), BatchTick::Idle);
+    assert_eq!(gas.batch_tick(&cfg, 4).await.unwrap(), BatchTick::Idle);
     let unresolved = gas.load(&batch_id).await.unwrap().unwrap();
     assert!(!unresolved.paid && unresolved.failure.is_none());
     assert!(gas.batch_is_quarantined(&unresolved).await.unwrap());

@@ -130,10 +130,10 @@ together.
 Each queue keeps a count that includes in-flight events and an ordered set of
 unassigned events. The in-memory entries contain scheduling data and input
 sizes. The full tickets stay in SQLite until needed. The scheduler rotates
-between ready queues and limits each turn to one new batch. As long as
-settlement progresses it can continue immediately. An unresolved wallet
-operation takes priority, with a one-second retry delay that new admissions
-cannot bypass.
+between ready queues and limits each turn to one new batch. It can continue
+immediately when other work is ready. Unresolved work backs off for 1, 2, 4,
+8, 16, 32 and then 60 seconds between attempts. Timers live in memory.
+Restarting rebuilds outstanding work from durable receipts and wallet state.
 
 Admission has a local registration lock, separate from the wallet network
 gate. It uses cached keyset metadata and CDK's pure fee calculation. Unknown or
@@ -186,10 +186,34 @@ finalization resumes those updates without another collection.
 Synthetic batches reuse the current receipt/original-token binding, CDK saga,
 exact input matching and recovered-output custody guards. An uncertain receive
 recovers the original operation; it never swaps a replacement ticket or counts
-SPENT alone as collection. Empty restore, mixed/PENDING state, missing recovery
-plans and unreachable mints remain unresolved. One uncertain wallet operation
-can delay further collection, while local admission remains available up to the
-queue bound.
+SPENT alone as collection. Missing or inconsistent state, PENDING, incomplete
+recovery plans and unreachable mints keep the affected work unresolved.
+Local admission remains available up to the queue bound.
+
+CDK normally searches all unfinished operations for a Mint and unit. The
+GAS recovery database view exposes only the selected receive and skips
+unrelated quote cleanup. It checks the operation ID on transaction and saga
+writes and the exact reserved inputs before replacing proofs. The wallet
+worker still serializes network operations. Another batch may proceed only
+when outstanding receives can be attributed to disjoint GAS work. Four
+outstanding receives across the wallet, or an unknown operation, block
+new collection until reconciliation makes room.
+
+### Mixed inputs
+
+If an atomic receive contains both SPENT and UNSPENT inputs, GAS verifies the
+original manifest, receive transaction, input reservations and expected outputs.
+For an active swap it requires two matching checks of the exact input set
+around an empty restore of the original blinded outputs, and no local output
+custody. A partial restore or any PENDING input keeps the receive unresolved.
+
+Before changing wallet rows, GAS records the decision and recovery plan under
+`keychat-gas-receive-isolation-v1`. An interrupted decision resumes from this
+journal. GAS marks the scoped transaction Failed, removes its reserved inputs
+and closes its operation. It sets aside each event containing a spent input
+for manual review and collects eligible original events separately. For a
+multi-proof event, even one spent input sets the entire event aside. The
+permit and original proof claims survive. These events do not count as paid.
 
 ### Missing wallet outputs
 
@@ -202,8 +226,8 @@ keep status checks separate from reclaim and avoid reclaiming an admitted
 ticket while collection can still be in progress.
 
 For an unresolved batch, GAS checks for one matching completed receive,
-the original members and recovery plan, no outstanding wallet operation or
-reservations, no local inputs or expected outputs, and a fresh Mint response
+the original members and recovery plan, no related operation or reservations,
+no local inputs or expected outputs, and a fresh Mint response
 confirming every exact input spent. If all checks pass, GAS records the batch
 for manual review in the same wallet's `keychat-gas-quarantine-v1` KV namespace
 before removing it from scheduling and pending capacity. This also applies to
@@ -241,18 +265,32 @@ the whole wallet, so one busy Mint can mask a delay at another. Use the
 per-Mint queue pressure logs alongside these alerts. Route the log messages
 through the deployment's alerting system.
 
+The worker rate-limits retry warnings separately by category to once per
+minute. `gas batch collection unresolved` includes a batch prefix, attempt
+count, delay and reason. When available, Mint diagnostics include the request
+type, HTTP status and numeric Cashu code. The response body is discarded.
+Check `gas collection constrained by an unowned wallet operation` against
+the protected database before intervening.
+
 ### Definitive failures
 
-A failed batch may collect each original member separately only after the batch
-is definitively resolved. The evidence is either an exact scoped CDK Failed
-transaction with compensated saga/reservations/inputs, or a typed definitive CDK
-local preparation error plus the existing complete no-request evidence (no
-related transaction, saga, input rows or recovery outputs). There is no
-error-string matching or manual uncertain-saga clearing. Only that recorded
-failed parent is exempted from a child's overlap check. Invalid original members
-remain accepted-but-failed with a durable failure record; good original members
-can collect. A replay preserves the earlier permit even for a failed collection
+A failed batch may collect eligible members separately only after the batch
+is resolved. This requires the mixed-input checks above, an exact compensated
+CDK Failed transaction, or a typed local preparation error with complete
+no-request evidence. If CDK already compensated a failed parent with a saved
+output plan, GAS checks the exact input states and absence of output custody
+before proceeding. A remote UNSPENT response alone cannot authorize a new
+receive. Only the recorded failed parent is exempted from a child's overlap
+check. GAS records a durable failure for invalid original members and can
+collect the remaining tickets. An individual compensated receive with a saved
+recovery plan goes to manual review when its original failure cannot be
+classified. A replay preserves the earlier permit even for a failed collection
 and never consumes a new token.
+
+An upgrade does not reopen historical terminal failures. Use the
+[offline receipt audit](gas-receipt-audit.md) on a consistent standalone
+snapshot to count candidates for investigation. A retained original token
+does not prove that the Mint still considers it spendable.
 
 Old confirmed per-event receipts retain their permits. Old unresolved
 synchronous receipts retain their original recovery semantics and are recovered
@@ -270,12 +308,13 @@ refresh. The HTTP deadline is `timeout_ms` (10 seconds in the template),
 capped at 30 seconds. Rate-limit waiting is bounded separately by one
 refill interval plus one second. Metadata, swaps, state checks and recovery
 share the wallet's rate budget. A full recovery can involve several requests.
-Timeouts and HTTP 408, 429 or 5xx responses to a swap leave its outcome
-uncertain, even when the response body describes a definitive rejection.
-The worker reconciles the original operation on a subsequent turn.
-An ambiguous replay followed by UNSPENT
-cannot cancel the operation. A partial or malformed restore keeps recovery
-pending.
+Only a swap HTTP 400 with a recognized Cashu proof error (10001, 11007 or
+20008) can signal a definitive proof rejection through the batch transport.
+HTTP 429, other proxy errors, unknown codes, malformed error bodies, 5xx
+and timeouts leave the outcome uncertain. This also applies to a 5xx with a
+proof error in its body. The worker reconciles the original operation on a
+subsequent turn. An ambiguous replay followed by UNSPENT cannot cancel the
+operation. A partial or malformed restore keeps recovery pending.
 
 The template configures the Stamp wallet's CDK HTTP limiter with a refill of
 600 requests per minute and a burst of 30. A full bucket can permit up to 630
@@ -297,16 +336,18 @@ worker, delayed settlement, incomplete recovery, lost quarantine write
 acknowledgements, offline reconstruction and worker panic recovery.
 The concurrent GAS handler test enables the template's Stamp HTTP budget.
 
-Run the separate capacity test from the repository root with:
+Run both capacity tests from the repository root.
 
 ```sh
 cargo test -p keychat-relay-ext --bin keychat-relay-gas --locked --offline \
-  stamp_queue_admits_rebuilds_and_settles_10000 -- --ignored --nocapture
+  stamp_queue_ -- --ignored --nocapture --test-threads=1
 ```
 
-It fills the wallet queue with 32 concurrent submissions, checks overflow
+The first fills the wallet queue with 32 concurrent submissions, checks overflow
 and replay, reopens SQLite, and drains 10,000 single-proof tickets. It checks
 each event against its transaction, all 200 swaps and the unspent balance.
-This test bypasses source throttling and disables the test wallet's HTTP
-limiter to isolate queue capacity and settlement correctness. Its timings
-do not predict production throughput.
+The second keeps the first 50 inputs pending while the remaining 9,950 settle
+at the same Mint. After restart it verifies recovery of the original transaction
+and a wallet balance of 10,000. Both tests bypass source throttling and disable
+the test wallet's HTTP limiter to isolate queue capacity and settlement
+correctness. Their timings do not predict production throughput.
