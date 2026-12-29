@@ -20,6 +20,28 @@ pub struct EventInfo {
     pub id: ::prost::alloc::string::String,
     #[prost(string, repeated, tag = "2")]
     pub to: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(uint32, optional, tag = "3")]
+    pub kind: ::core::option::Option<u32>,
+    #[prost(bool, optional, tag = "4")]
+    pub mute: ::core::option::Option<bool>,
+    /// Present when the producer forwards the complete outer tag array.
+    #[prost(message, optional, tag = "5")]
+    pub tags: ::core::option::Option<EventTags>,
+    /// Raw 32-byte outer event author for kind 1059, as supplied by the trusted relay.
+    #[prost(bytes = "vec", optional, tag = "6")]
+    pub author_pubkey: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+}
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct EventTags {
+    #[prost(message, repeated, tag = "1")]
+    pub entries: ::prost::alloc::vec::Vec<EventTag>,
+}
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct EventTag {
+    #[prost(string, repeated, tag = "1")]
+    pub values: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// Generated server implementations.
 pub mod subscription_server {
