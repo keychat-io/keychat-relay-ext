@@ -269,3 +269,114 @@ async fn receive_with_lost_response_quarantines_only_after_consistent_empty_rest
     assert_eq!(mint.requests.load(Ordering::SeqCst), 3);
     server.abort();
 }
+
+#[tokio::test]
+async fn legacy_review_preserves_receipts_and_claims_and_only_skips_marked_events() {
+    let unit = CurrencyUnit::custom("stamp");
+    let (gas, mint, url, dir, server) = fixture_batch(unit.clone(), 0).await;
+    gas.wallet(&url, &unit)
+        .unwrap()
+        .keysets(KeysetLoadPolicy::Refresh)
+        .await
+        .unwrap();
+    let cfg = BatchConfig {
+        enabled: true,
+        size: 1,
+        ..Default::default()
+    };
+    let mut originals = Vec::new();
+    for n in 1..=7 {
+        let mut r = gas
+            .original_receipt(
+                event(n),
+                url.clone(),
+                unit.clone(),
+                vec![mint.proof(1)],
+                1,
+                1,
+            )
+            .unwrap();
+        r.recovery_attempted = true;
+        r.recovery_outputs = Some(vec![(mint.proof(1).y().unwrap().to_string(), 1)]);
+        gas.save(&r).await.unwrap();
+        gas.claim_original(&r).await.unwrap();
+        if n == 7 {
+            continue;
+        }
+        let raw = gas
+            .db
+            .kv_read(NS, &gas.scope, &r.event)
+            .await
+            .unwrap()
+            .unwrap();
+        let record = serde_json::json!({
+            "reason":"spent_inputs_missing_custody",
+            "receipt_digest":hash(&[gas.scope.as_bytes(),r.event.as_bytes(),&raw]),
+            "observed_at":123
+        });
+        gas.db
+            .kv_write(
+                LEGACY_QUARANTINE_NS,
+                &gas.scope,
+                &r.event,
+                &serde_json::to_vec(&record).unwrap(),
+            )
+            .await
+            .unwrap();
+        originals.push((r.event.clone(), raw));
+    }
+    drop(gas);
+    let gas = reopen_batch(&dir, &url, unit).await;
+    for _ in 0..2 {
+        gas.initialize_batch(&cfg).await.unwrap();
+        let state = gas.registration.lock().await;
+        assert!(state.review_reported);
+        assert_eq!(state.legacy, BTreeSet::from([event(7)]));
+        assert!(state.pending.is_empty());
+    }
+    for (id, raw) in originals {
+        assert_eq!(gas.admission_status(&id).await.unwrap(), Some(false));
+        assert!(!gas.reconcile(&id).await.unwrap());
+        assert_eq!(
+            gas.db.kv_read(NS, &gas.scope, &id).await.unwrap().unwrap(),
+            raw
+        );
+        let r = gas.load(&id).await.unwrap().unwrap();
+        let token = &r.original.as_ref().unwrap().token;
+        assert!(gas
+            .enqueue(
+                event(80),
+                parse_token(token, &gas.input_limits).unwrap(),
+                1,
+                &cfg
+            )
+            .await
+            .unwrap_err()
+            .is::<InvalidTicket>());
+    }
+    assert_eq!(mint.requests.load(Ordering::SeqCst), 0);
+    gas.enqueue(
+        event(99),
+        parse_token(&mint.token(&url, 1), &gas.input_limits).unwrap(),
+        1,
+        &cfg,
+    )
+    .await
+    .unwrap();
+    gas.batch_tick(&cfg, now() + 1).await.unwrap();
+    assert!(gas.load(&event(99)).await.unwrap().unwrap().paid);
+    assert_eq!(mint.swaps.load(Ordering::SeqCst), 1);
+    assert_eq!(gas.registration.lock().await.retries.legacy.len(), 1);
+    let marker = gas
+        .db
+        .kv_read(LEGACY_QUARANTINE_NS, &gas.scope, &event(1))
+        .await
+        .unwrap()
+        .unwrap();
+    gas.db
+        .kv_write(LEGACY_QUARANTINE_NS, &gas.scope, &event(7), &marker)
+        .await
+        .unwrap();
+    assert!(gas.initialize_batch(&cfg).await.is_err());
+    server.abort();
+}

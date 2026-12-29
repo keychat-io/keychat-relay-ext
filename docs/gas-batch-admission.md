@@ -239,7 +239,13 @@ status, refund, replacement charge or separate collection of members.
 Investigate `gas batch quarantined for manual review` against the protected
 wallet records. The logged `batch_ref` is the first 12 hex characters after
 `gas_batch_`. Use the full manifest and transaction binding for verification.
-On restart, `gas batches require manual collection review` gives the count.
+On startup, `gas quarantined receipts at startup` summarizes batch and legacy
+review counts once. Individually reviewed synchronous receipts have separate
+markers in `keychat-gas-legacy-quarantine-v1` bound to the relay scope, event
+ID and exact stored receipt bytes. GAS excludes them from automatic recovery
+and still denies unpaid replays. Keep the original receipts, proof claims and
+review markers together. A missing or mismatched binding stops reconstruction.
+Older releases ignore these markers and may resume legacy reconciliation.
 Keep the original database, its owner marker and seed together.
 Compare the batch, transaction and expected outputs before deciding how to
 account for the discrepancy. Do not clear claims or edit the paid flags.

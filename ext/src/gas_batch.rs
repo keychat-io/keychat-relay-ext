@@ -17,6 +17,7 @@ pub(super) use health::BatchHealth;
 #[path = "gas_quarantine.rs"]
 mod quarantine;
 pub(super) const QUARANTINE_NS: &str = "keychat-gas-quarantine-v1";
+pub(super) const LEGACY_QUARANTINE_NS: &str = "keychat-gas-legacy-quarantine-v1";
 
 #[path = "gas_batch_retry.rs"]
 mod retry;
@@ -324,7 +325,7 @@ pub(super) struct Registration {
     // Only unfinished admissions/manifests are indexed. History stays on disk.
     pending: PendingQueue,
     batches: BTreeSet<String>,
-    quarantined: usize,
+    review_reported: bool,
     last_batch: Option<String>,
     last_legacy: Option<String>,
     prefer_existing: bool,
@@ -416,11 +417,26 @@ impl CashuWallet {
         let mut manifests = Vec::new();
         let mut assignments = BTreeSet::new();
         let mut legacy = BTreeSet::new();
+        let mut isolated: HashSet<_> = self
+            .db
+            .kv_list(LEGACY_QUARANTINE_NS, &self.scope)
+            .await?
+            .into_iter()
+            .collect();
+        let legacy_review = isolated.len();
         for event in self.db.kv_list(NS, &self.scope).await? {
             let r = self
                 .load(&event)
                 .await?
                 .ok_or_else(|| anyhow!("missing receipt"))?;
+            if isolated.remove(&event) {
+                ensure!(
+                    self.legacy_is_quarantined(&r).await?,
+                    "missing legacy quarantine record"
+                );
+                self.claim_original(&r).await?;
+                continue;
+            }
             if r.members.is_some() {
                 manifests.push(event);
                 continue;
@@ -436,6 +452,7 @@ impl CashuWallet {
                 assignments.insert(event);
             }
         }
+        ensure!(isolated.is_empty(), "missing quarantined legacy receipt");
         // The manifest is authoritative if assignment stopped halfway through.
         let mut ownership = BTreeSet::new();
         let mut repairs = Vec::new();
@@ -447,6 +464,7 @@ impl CashuWallet {
             .into_iter()
             .collect();
         let quarantined = quarantine_ids.len();
+        let mut batch_members = 0usize;
         for id in manifests {
             let r = self
                 .load(&id)
@@ -461,6 +479,9 @@ impl CashuWallet {
                 );
             }
             let members = r.members.as_ref().unwrap();
+            if is_quarantined {
+                batch_members += members.len();
+            }
             for member in members {
                 ensure!(
                     ownership.insert(member.clone()),
@@ -527,10 +548,16 @@ impl CashuWallet {
             .retries
             .buckets
             .retain(|bucket, _| state.pending.buckets.contains_key(bucket));
-        if quarantined > state.quarantined {
-            error!(quarantined, "gas batches require manual collection review");
+        if !state.review_reported && legacy_review + batch_members > 0 {
+            info!(
+                quarantined,
+                batch_members,
+                legacy_review,
+                total = legacy_review + batch_members,
+                "gas quarantined receipts at startup"
+            );
+            state.review_reported = true;
         }
-        state.quarantined = quarantined;
         state.ready = true;
         self.batch_health.set_pending(state.pending.len());
         Ok(())
@@ -1066,7 +1093,6 @@ impl CashuWallet {
                         state.pending.remove(member);
                     }
                     state.batches.remove(&id);
-                    state.quarantined += 1;
                     state.ready = true;
                     self.batch_health.set_pending(state.pending.len());
                     record.alert(&batch, state.pending.len());

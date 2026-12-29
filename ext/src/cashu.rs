@@ -371,15 +371,15 @@ impl CashuWallet {
         }
         let keys = this.db.kv_list(NS, &this.scope).await?;
         for event in keys {
-            if gas
-                && this
-                    .load(&event)
-                    .await?
-                    .is_some_and(|r| r.queued_at.is_some() || r.members.is_some())
-            {
-                // initialize_batch already required all async work to be drained.
-                // Preserve its permits/history without reopening old operations.
-                continue;
+            if gas {
+                if let Some(r) = this.load(&event).await? {
+                    if r.queued_at.is_some()
+                        || r.members.is_some()
+                        || (!r.paid && this.legacy_is_quarantined(&r).await?)
+                    {
+                        continue;
+                    }
+                }
             }
             match this.status(event.clone(), conf.timeout_ms).await {
                 Ok(Some(true)) => debug!(event_id=%event, "receipt confirmed during startup"),
@@ -902,6 +902,9 @@ impl CashuWallet {
             return Ok(true);
         }
         if r.original.is_none() || r.failure.is_some() || self.mixed_resolution_pending(&r).await? {
+            return Ok(false);
+        }
+        if r.queued_at.is_none() && r.members.is_none() && self.legacy_is_quarantined(&r).await? {
             return Ok(false);
         }
         let parent = if r.queued_at.is_some() {

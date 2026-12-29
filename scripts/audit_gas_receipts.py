@@ -15,6 +15,7 @@ from uuid import UUID
 
 RECEIPTS = "keychat-receipts-v1"
 QUARANTINE = "keychat-gas-quarantine-v1"
+LEGACY_QUARANTINE = "keychat-gas-legacy-quarantine-v1"
 SPENT_INPUT_REVIEW = "spent original input requires manual collection review"
 FAILED_RECEIVE_REVIEW = "failed original receive requires manual collection review"
 HEX_ID = re.compile(r"[0-9a-f]{64}")
@@ -136,7 +137,7 @@ def check_quarantine(batch, key, record):
     )
 
 
-def summarize(receipts, quarantine):
+def summarize(receipts, quarantine, isolated):
     owners = {}
     for (scope, key), batch in receipts.items():
         if batch.get("members") is None:
@@ -164,6 +165,19 @@ def summarize(receipts, quarantine):
 
     for identity, record in quarantine.items():
         check_quarantine(receipts.get(identity), identity[1], record)
+    for identity, record in isolated.items():
+        row = receipts.get(identity)
+        require(
+            row is not None and not row["paid"] and row["has_original"]
+            and all(row.get(field) is None for field in
+                    ("members", "queued_at", "batch_id", "failure", "transaction_id"))
+            and row.get("recovery_attempted") is True
+            and isinstance(row.get("recovery_outputs"), list) and bool(row["recovery_outputs"])
+            and record.get("reason") == "spent_inputs_missing_custody"
+            and record.get("receipt_digest") == row["receipt_digest"]
+            and is_u64(record.get("observed_at")) and record["observed_at"] > 0,
+            "invalid legacy quarantine record",
+        )
 
     counts = {}
     for identity, receipt in receipts.items():
@@ -173,7 +187,7 @@ def summarize(receipts, quarantine):
         require(batch_id is None or (parent and batch_id == parent[1]), "missing GAS batch manifest")
         totals = counts.setdefault(receipt["unit"], dict.fromkeys(COUNTS, 0))
         failure = receipt.get("failure")
-        if parent in quarantine:
+        if parent in quarantine or identity in isolated:
             require(not receipt["paid"] and failure is None, "inconsistent GAS quarantine member")
             totals["quarantined"] += 1
         elif receipt["paid"]:
@@ -203,7 +217,7 @@ def standalone_snapshot(path):
 def audit(snapshot):
     path = Path(snapshot).resolve(strict=True)
     original_stat = standalone_snapshot(path)
-    receipts, quarantine = {}, {}
+    receipts, quarantine, isolated = {}, {}, {}
     # Immutable mode is appropriate only for offline snapshots and prevents
     # SQLite from opening or creating sidecar files.
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as database:
@@ -222,18 +236,20 @@ def audit(snapshot):
         for namespace, scope, key, data in database.execute(
             "SELECT primary_namespace, secondary_namespace, key, value FROM kv_store "
             "WHERE (primary_namespace = ? AND secondary_namespace NOT IN ('proof-claims', 'sas-storage')) "
-            "OR primary_namespace = ?",
-            (RECEIPTS, QUARANTINE),
+            "OR primary_namespace IN (?, ?)",
+            (RECEIPTS, QUARANTINE, LEGACY_QUARANTINE),
         ):
             require(isinstance(scope, str) and isinstance(key, str), "invalid GAS storage key")
             identity = (scope, key)
-            table = receipts if namespace == RECEIPTS else quarantine
+            table = {RECEIPTS: receipts, QUARANTINE: quarantine, LEGACY_QUARANTINE: isolated}[namespace]
             require(identity not in table, "duplicate GAS storage key")
             table[identity] = (
                 read_receipt(scope, key, data) if namespace == RECEIPTS else decode_row(data)
             )
+            if namespace == RECEIPTS:
+                table[identity]["receipt_digest"] = binding_hash(scope, key, data)
     require(standalone_snapshot(path) == original_stat, "snapshot changed during the audit")
-    return summarize(receipts, quarantine)
+    return summarize(receipts, quarantine, isolated)
 
 
 def main():

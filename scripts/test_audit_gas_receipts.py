@@ -154,6 +154,20 @@ class GasAuditTests(unittest.TestCase):
         for value in (str(self.snapshot), SCOPE, MINT, TOKEN, *private_values):
             self.assertNotIn(value, result.stderr)
 
+    def test_legacy_marker_only_counts_the_bound_original(self):
+        old = receipt(1, queued=False, recovery_attempted=True, recovery_outputs=[["out", 2]])
+        other = receipt(2, queued=False, recovery_attempted=True, recovery_outputs=[["out", 2]])
+        self.save_receipts(old, other)
+        marker = json.dumps({
+            "reason": "spent_inputs_missing_custody", "observed_at": 123,
+            "receipt_digest": gas.binding_hash(SCOPE, old["event"], json.dumps(old).encode()),
+        }).encode()
+        self.insert(gas.LEGACY_QUARANTINE, SCOPE, old["event"], marker)
+        counts = gas.audit(self.snapshot)["stamp"]
+        self.assertEqual((counts["legacy"], counts["quarantined"], counts["paid"]), (1, 1, 0))
+        self.insert(gas.LEGACY_QUARANTINE, SCOPE, other["event"], marker)
+        self.assert_closed(self.run_audit(), other["event"])
+
     def test_missing_snapshot_and_sidecars(self):
         missing = self.snapshot.parent / "protected-name.sqlite"
         self.assert_closed(self.run_audit(missing), str(missing))

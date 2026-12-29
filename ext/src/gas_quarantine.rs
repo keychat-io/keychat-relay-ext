@@ -1,6 +1,15 @@
 //! Durable review records for completed CDK receives without evidence of custody.
 use super::*;
 
+// Only an explicit offline review can create this marker. Bind the exact
+// stored receipt, including the original ticket and expected outputs.
+#[derive(Deserialize)]
+struct LegacyQuarantine {
+    reason: Reason,
+    receipt_digest: String,
+    observed_at: u64,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Reason {
@@ -62,6 +71,42 @@ impl BatchQuarantine {
 }
 
 impl CashuWallet {
+    pub(in crate::cashu) async fn legacy_is_quarantined(
+        &self,
+        r: &Receipt,
+    ) -> anyhow::Result<bool> {
+        let Some(bytes) = self
+            .db
+            .kv_read(LEGACY_QUARANTINE_NS, &self.scope, &r.event)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let record: LegacyQuarantine = serde_json::from_slice(&bytes)?;
+        let raw = self
+            .db
+            .kv_read(NS, &self.scope, &r.event)
+            .await?
+            .ok_or_else(|| anyhow!("missing legacy receipt"))?;
+        ensure!(
+            matches!(record.reason, Reason::SpentInputsMissingCustody)
+                && record.observed_at > 0
+                && record.receipt_digest
+                    == hash(&[self.scope.as_bytes(), r.event.as_bytes(), &raw])
+                && !r.paid
+                && r.failure.is_none()
+                && r.transaction_id.is_none()
+                && r.members.is_none()
+                && r.queued_at.is_none()
+                && r.batch_id.is_none()
+                && r.original.is_some()
+                && r.recovery_attempted
+                && r.recovery_outputs.as_ref().is_some_and(|ys| !ys.is_empty()),
+            "invalid legacy quarantine record"
+        );
+        Ok(true)
+    }
+
     pub(in crate::cashu) async fn batch_is_quarantined(
         &self,
         batch: &Receipt,

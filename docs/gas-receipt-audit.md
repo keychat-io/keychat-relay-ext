@@ -15,7 +15,7 @@ The report contains event counts by currency unit. It counts each receipt once a
 | `legacy` | The event has an unresolved synchronous receipt without a batch acceptance timestamp. |
 | `failed` | The event has a durable failure marker for collection. |
 | `manual_review` | The event has a durable manual-review marker for a spent input or a failed original receive. |
-| `quarantined` | The event belongs to a batch with a durable quarantine record. |
+| `quarantined` | The event belongs to a quarantined batch or has an explicit legacy quarantine marker. |
 
 `failed_with_original` and `manual_review_with_original` count how many receipts in those categories still have a bound original token in the snapshot. Retention establishes which local records remain available for a separate investigation.
 
